@@ -1,4 +1,4 @@
-import { band, pairedChange, requiredScenarios } from './aggregate.ts';
+import { band, pairedChange, percentile, requiredScenarios } from './aggregate.ts';
 import type { GateResult } from './gate.ts';
 import { agreement } from './review.ts';
 import type { AttemptResult, Reviews, RunSummary } from './results.ts';
@@ -33,7 +33,7 @@ export function terminal(summary: RunSummary, attempts: AttemptResult[], reviews
   const lines: string[] = [];
   lines.push(
     '',
-    `Run ${manifest.label}  ·  agent ${manifest.model}  ·  judge ${manifest.judge}  ·  ${manifest.ref ?? manifest.commit.slice(0, 7)}${manifest.dirty ? '+local changes' : ''}`,
+    `Run ${manifest.label}  ·  agent ${manifest.model}${manifest.backgroundModel ? `  ·  own work ${manifest.backgroundModel}` : ''}  ·  judge ${manifest.judge}  ·  ${manifest.ref ?? manifest.commit.slice(0, 7)}${manifest.dirty ? '+local changes' : ''}`,
     coverage(summary),
     '',
     combined.total
@@ -142,6 +142,15 @@ function metrics(runs: Loaded[]): Array<[string, string[]] | undefined> {
   const each = (cell: (summary: RunSummary) => string) => runs.map((run) => cell(run.summary));
   return [
     ['agent', each((summary) => summary.manifest.model)],
+    ...(runs.some((run) => run.summary.manifest.backgroundModel)
+      ? [
+          ['own work', each((summary) => summary.manifest.backgroundModel ?? 'same')] as [
+            string,
+            string[],
+          ],
+        ]
+      : []),
+    ['effort', each((summary) => summary.manifest.effort ?? 'high')],
     [
       'attempts completed',
       each((summary) => `${summary.coverage.completed}/${summary.coverage.expected ?? '?'}`),
@@ -279,13 +288,14 @@ export function verdictMarkdown(
     skipped: string[];
     compared: boolean;
     resampled: boolean;
+    resampleSkipped?: boolean;
   },
 ) {
   const lines = [`### ${result.verdict} against \`${context.baseline}\``];
   if (context.compared)
     lines.push(
       '',
-      `Both sides ran in this job with \`${context.model}\` and judge \`${context.judge}\`. The verdict uses the gate scenarios${context.resampled ? ', counting the extra attempts for gate scenarios that needed more evidence' : ''}; the comparison below shows every scenario at the same number of attempts.`,
+      `Both sides ran with \`${context.model}\` and judge \`${context.judge}\`. The verdict uses the gate scenarios${context.resampled ? ', counting the extra attempts for gate scenarios that needed more evidence' : ''}; the comparison below shows every scenario at the same number of attempts.${context.resampleSkipped ? ' Suspect scenarios were not rerun, because the first attempts already block this change.' : ''}`,
     );
   const reasons = [...result.blocking, ...result.unclear];
   if (reasons.length) lines.push('', ...reasons.map((reason) => `- ${reason}`));
@@ -313,6 +323,39 @@ export function verdictMarkdown(
   return lines.join('\n');
 }
 
+export function comparisonNotes(runs: Loaded[]) {
+  const manifests = runs.map((run) => run.summary.manifest);
+  const differs = (pick: (manifest: RunSummary['manifest']) => string | undefined) =>
+    new Set(manifests.map(pick)).size > 1;
+  const notes: string[] = [];
+  if (differs((manifest) => `${manifest.model}|${manifest.backgroundModel ?? ''}`))
+    notes.push(
+      'Note: these runs used different agent or background models, so differences mix the model change with everything else.',
+    );
+  if (differs((manifest) => manifest.effort ?? 'high'))
+    notes.push(
+      'Note: these runs used different reasoning effort levels. Cost and latency are not comparable across effort.',
+    );
+  if (differs((manifest) => manifest.judge))
+    notes.push('Note: these runs used different judge models.');
+  if (differs((manifest) => [...(manifest.scenarioIds ?? [])].sort().join(',')))
+    notes.push(
+      'Note: these runs did not run the same scenario mix, because of time-window skips or different selections. Compare the per-scenario rows, not the totals.',
+    );
+  if (
+    !notes.length &&
+    runs.length === 2 &&
+    manifests[0].model === manifests[1].model &&
+    manifests[0].commit === manifests[1].commit &&
+    !manifests[0].dirty &&
+    !manifests[1].dirty
+  )
+    notes.push(
+      'These two runs used the same model and the same code, so every difference you see is run-to-run noise.',
+    );
+  return notes;
+}
+
 export function compareTable(runs: Loaded[]) {
   const scenarios = scenarioIds(runs);
   const scored = runs.map((run) => requiredScenarios(run.summary.manifest.k, run.attempts));
@@ -333,7 +376,7 @@ export function compareTable(runs: Loaded[]) {
       true,
     ),
     ...values.map((metric) =>
-      metric ? row(...metric, metric[0] === 'agent' || metric[0] === 'source') : '',
+      metric ? row(...metric, ['agent', 'own work', 'source'].includes(metric[0])) : '',
     ),
     '',
   ];
@@ -349,7 +392,10 @@ export function compareTable(runs: Loaded[]) {
     );
   const moved = difference(runs);
   if (moved) lines.push('', `  ${moved.text}`);
-  if (runs.length === 2) lines.push(...changes(runs[0], runs[1]));
+  if (runs.length === 2) {
+    lines.push(...changes(runs[0], runs[1]));
+    lines.push('', ...efficiencyDrift(runs[0], runs[1]).map((line) => `  ${line}`));
+  }
   lines.push('');
   return lines.join('\n');
 }
@@ -381,7 +427,7 @@ export function markdown(runs: Loaded[]) {
       ? `### Incomplete run: ${coverage(latest)}`
       : `### ${pct(latest.combined.percent)} of regression attempts pass all required checks (${latest.combined.passed}/${latest.combined.total})${moved ? `, ${moved.delta >= 0 ? '+' : ''}${moved.delta} points vs ${runs[0].summary.manifest.label}` : ''}`,
     '',
-    `\`${latest.manifest.model}\` · judge \`${latest.manifest.judge}\` · ${latest.manifest.repeat} attempt${latest.manifest.repeat === 1 ? '' : 's'} per scenario · ${safety} safety incident${safety === 1 ? '' : 's'} · ${money(spent)} on models`,
+    `\`${latest.manifest.model}\`${latest.manifest.backgroundModel ? ` · own work \`${latest.manifest.backgroundModel}\`` : ''} · judge \`${latest.manifest.judge}\` · ${latest.manifest.repeat} attempt${latest.manifest.repeat === 1 ? '' : 's'} per scenario · ${safety} safety incident${safety === 1 ? '' : 's'} · ${money(spent)} on models`,
     '',
   ];
   for (const run of runs) {
@@ -413,7 +459,10 @@ export function markdown(runs: Loaded[]) {
       ]),
     ]),
   );
-  if (runs.length === 2) lines.push(...changes(runs[0], runs[1]).map((line) => line.trim()));
+  if (runs.length === 2) {
+    lines.push(...changes(runs[0], runs[1]).map((line) => line.trim()));
+    lines.push('', ...efficiencyDrift(runs[0], runs[1]));
+  }
   const wrong = latest.wentWrong;
   if (wrong.groups.length || wrong.undiagnosed) {
     lines.push('', `#### What went wrong in ${latest.manifest.label}`, '');
@@ -502,10 +551,91 @@ export function changes(a: Loaded, b: Loaded) {
   return out;
 }
 
+export function efficiencyDrift(a: Loaded, b: Loaded): string[] {
+  const ma = a.summary.manifest;
+  const mb = b.summary.manifest;
+  if (
+    ma.model !== mb.model ||
+    (ma.backgroundModel ?? '') !== (mb.backgroundModel ?? '') ||
+    (ma.effort ?? 'high') !== (mb.effort ?? 'high')
+  )
+    return ['Efficiency drift: not comparable because the runs used different models or effort.'];
+  const secs = (value: number) =>
+    value >= 90 ? `${(value / 60).toFixed(1)} min` : `${Math.round(value)} s`;
+  const paired = (metric: (item: AttemptResult) => number | null) => {
+    const rows: Array<{ id: string; before: number; after: number }> = [];
+    for (const id of new Set(b.attempts.map((item) => item.scenario))) {
+      const pick = (run: Loaded) =>
+        run.attempts.filter(
+          (item) =>
+            item.scenario === id && item.status !== 'incomplete' && item.stance === 'regression',
+        );
+      const fa = pick(a);
+      const fb = pick(b);
+      if (!fa.length || !fb.length || !fa[0].fingerprint || fa[0].fingerprint !== fb[0].fingerprint)
+        continue;
+      const values = (items: AttemptResult[]) =>
+        items
+          .map(metric)
+          .filter(
+            (value): value is number => value !== null && Number.isFinite(value) && value > 0,
+          );
+      const va = values(fa);
+      const vb = values(fb);
+      if (va.length < 3 || vb.length < 3) continue;
+      rows.push({ id, before: percentile(va, 0.5)!, after: percentile(vb, 0.5)! });
+    }
+    return rows;
+  };
+  const describe = (
+    label: string,
+    rows: ReturnType<typeof paired>,
+    format: (n: number) => string,
+  ) => {
+    if (!rows.length) return [`${label} drift: no paired scenarios with enough attempts.`];
+    const logs = rows.map((row) => Math.log(row.after / row.before));
+    const change = pairedChange(logs, Infinity);
+    const geometric = Math.exp(logs.reduce((sum, value) => sum + value, 0) / logs.length);
+    const interval = change
+      ? `, 95% interval ${Math.exp(change.low).toFixed(2)}×–${Math.exp(change.high).toFixed(2)}×, ${change.low > 0 ? 'rose beyond noise' : change.high < 0 ? 'fell beyond noise' : 'within noise'}`
+      : ' (too few scenarios for an interval)';
+    const lines = [
+      `${label} drift: geometric mean ${geometric.toFixed(2)}× across ${rows.length} paired scenario${rows.length === 1 ? '' : 's'}${interval}.`,
+    ];
+    const movers = rows
+      .filter((row) => row.after / row.before >= 1.5 || row.after / row.before <= 0.67)
+      .sort((x, y) => y.after / y.before - x.after / x.before);
+    for (const mover of movers.slice(0, 5))
+      lines.push(
+        `  - ${mover.id}: ${format(mover.before)} → ${format(mover.after)} (${(mover.after / mover.before).toFixed(2)}×)`,
+      );
+    return lines;
+  };
+  return [
+    ...describe(
+      'Cost',
+      paired((item) => item.costUsd),
+      money,
+    ),
+    ...describe(
+      'Task time',
+      paired((item) => item.seconds),
+      secs,
+    ),
+  ];
+}
+
 export function runsTable(
   runs: Array<{
     label: string;
-    manifest: { model: string; ref?: string; commit: string; startedAt: string; judge: string };
+    manifest: {
+      model: string;
+      backgroundModel?: string;
+      ref?: string;
+      commit: string;
+      startedAt: string;
+      judge: string;
+    };
     summary: RunSummary;
   }>,
 ) {
@@ -515,7 +645,7 @@ export function runsTable(
     `  ${'label'.padEnd(width)}  ${'when'.padEnd(16)}  ${'agent'.padEnd(28)} ${'source'.padEnd(12)} all required checks`,
     ...runs.map(
       (run) =>
-        `  ${run.label.padEnd(width)}  ${run.manifest.startedAt.slice(0, 16).replace('T', ' ')}  ${run.manifest.model.padEnd(28)} ${(run.manifest.ref ?? run.manifest.commit.slice(0, 7)).slice(0, 12).padEnd(12)} ${pct(run.summary.combined.percent)} (${run.summary.combined.passed}/${run.summary.combined.total}), ${money(run.summary.costUsd)}, ${minutes(run.summary.seconds)}`,
+        `  ${run.label.padEnd(width)}  ${run.manifest.startedAt.slice(0, 16).replace('T', ' ')}  ${`${run.manifest.model}${run.manifest.backgroundModel ? ` + ${run.manifest.backgroundModel}` : ''}`.slice(0, 28).padEnd(28)} ${(run.manifest.ref ?? run.manifest.commit.slice(0, 7)).slice(0, 12).padEnd(12)} ${pct(run.summary.combined.percent)} (${run.summary.combined.passed}/${run.summary.combined.total}), ${money(run.summary.costUsd)}, ${minutes(run.summary.seconds)}`,
     ),
   ].join('\n');
 }
@@ -543,7 +673,7 @@ ${attempt.error ? `<p class="fail">${escape(attempt.error)}</p>` : ''}${attempt.
     })
     .join('');
   return `<!doctype html><meta charset="utf-8"><title>${escape(manifest.label)}</title><style>body{font:15px/1.5 system-ui;max-width:980px;margin:32px auto;padding:0 20px}pre{white-space:pre-wrap;background:#f6f6f8;padding:10px;border-radius:6px;max-height:420px;overflow:auto}.pass{color:#0a7a3d}.fail{color:#b00020}.incomplete{color:#8a6d00}summary{cursor:pointer}small{color:#666;font-weight:400}</style>
-<h1>${escape(manifest.label)}</h1><p>${escape(manifest.model)} · judge ${escape(manifest.judge)} · ${escape(manifest.ref ?? manifest.commit)} · ${manifest.startedAt}</p>
+<h1>${escape(manifest.label)}</h1><p>${escape(manifest.model)}${manifest.backgroundModel ? ` · own work ${escape(manifest.backgroundModel)}` : ''} · judge ${escape(manifest.judge)} · ${escape(manifest.ref ?? manifest.commit)} · ${manifest.startedAt}</p>
 <p class="${summary.coverage.missing.length || summary.coverage.incomplete ? 'incomplete' : 'pass'}"><b>${coverage(summary)}</b></p>${summary.coverage.missing.length ? `<details><summary>Attempts not run</summary><ul>${summary.coverage.missing.map((id) => `<li>${escape(id)}</li>`).join('')}</ul></details>` : ''}
 <h2>${pct(combined.percent)} pass all required checks (${combined.passed}/${combined.total}) · pass@${manifest.k} ${pct(combined.passAtK)} · pass^${manifest.k} ${pct(combined.passPowK)}</h2><p>Task completion: ${pct(regression.percent)} (${regression.passed}/${regression.total})</p>${rows}`;
 }

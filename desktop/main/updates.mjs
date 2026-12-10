@@ -1,3 +1,6 @@
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+
 const defaultRepository = 'n8n-io/nod';
 const hash = /^[a-f0-9]{64}$/;
 const sourceHash = /^[a-f0-9]{40}$/;
@@ -68,7 +71,9 @@ async function json(url, request, signal, accept = 'application/json') {
       await response.body?.cancel();
       continue;
     }
-    if (!response.ok || !response.body) throw new Error('Desktop updates are unavailable.');
+    if (!response.ok)
+      throw new Error(`The desktop update request failed (HTTP ${response.status}).`);
+    if (!response.body) throw new Error('The desktop update response is empty.');
     const chunks = [];
     let bytes = 0;
     for await (const chunk of response.body) {
@@ -88,6 +93,8 @@ async function githubReleaseTag(repository, name, request, signal) {
     redirect: 'manual',
   });
   await response.body?.cancel();
+  if (response.status >= 400)
+    throw new Error(`The desktop update request failed (HTTP ${response.status}).`);
   const target = new URL(response.headers.get('location') || '', alias);
   const prefix = `/${repository}/releases/download/`;
   const path = target.pathname.slice(prefix.length);
@@ -113,14 +120,17 @@ export function createUpdateSource({
   repository = defaultRepository,
   os = process.platform === 'win32' ? 'win32' : 'darwin',
   arch = process.platform === 'darwin' ? process.arch : 'arm64',
+  packaging = 'flatpak',
   fetch: request = fetch,
 } = {}) {
   if (!/^[A-Za-z0-9-]+\/[A-Za-z0-9][A-Za-z0-9._-]*$/.test(repository))
     throw new Error('The desktop update repository is invalid.');
   if (os === 'darwin' && !['arm64', 'x64'].includes(arch))
     throw new Error('Unsupported Mac update architecture.');
-  if (!['darwin', 'win32'].includes(os)) throw new Error('Unsupported desktop update platform.');
-  const platform = os === 'win32' ? 'win32-x64' : `darwin-${arch}`;
+  if (!['darwin', 'linux', 'win32'].includes(os))
+    throw new Error('Unsupported desktop update platform.');
+  if (os === 'linux' && sourceUrl) throw new Error('Linux updates use the public GitHub release.');
+  const platform = { linux: 'linux-x64', win32: 'win32-x64' }[os] ?? `darwin-${arch}`;
   const metadataName = (name) => (arch === 'arm64' ? `${name}.json` : `${name}-darwin-x64.json`);
   const direct = (tag, name) =>
     `https://github.com/${repository}/releases/download/${tag}/${encodeURIComponent(name)}`;
@@ -136,6 +146,35 @@ export function createUpdateSource({
         manifest: await json(direct(tag, name), request, signal, 'application/octet-stream'),
       };
     };
+    if (os === 'linux') {
+      const rpm = packaging === 'rpm';
+      return {
+        async latest(currentVersion, signal) {
+          const found = await latestManifest(
+            rpm ? 'release-linux-x64-rpm.json' : 'release-linux-x64.json',
+            currentVersion,
+            signal,
+          );
+          if (!found) return undefined;
+          const { version, manifest } = found;
+          if (
+            manifest.version !== version ||
+            manifest.platform !== (rpm ? 'linux-x64-rpm' : platform) ||
+            !sourceHash.test(manifest.source) ||
+            (rpm
+              ? manifest.rpm?.file !== 'nod-linux-x64.rpm' ||
+                !hash.test(manifest.rpm.sha256) ||
+                !Number.isSafeInteger(manifest.rpm.bytes) ||
+                manifest.rpm.bytes < 1
+              : !hash.test(manifest.commit))
+          )
+            throw new Error('The desktop update metadata is incompatible.');
+          return rpm
+            ? { version, source: manifest.source }
+            : { version, source: manifest.source, commit: manifest.commit };
+        },
+      };
+    }
     if (os === 'win32')
       return {
         async runtimeDownloadUrl(runtime) {
@@ -494,11 +533,49 @@ export function createDesktopUpdater({
   };
 }
 
+export function createNoticeUpdater({ source, currentVersion, command, onStatus = () => {} }) {
+  const controller = new AbortController();
+  let checking;
+  let disposed = false;
+  return {
+    ready: undefined,
+    check() {
+      if (disposed) return Promise.reject(new Error('Nod is closing.'));
+      if (!checking) onStatus('checking');
+      checking ??= source
+        .latest(currentVersion, controller.signal)
+        .then((candidate) => candidate && { ...candidate, command })
+        .finally(() => {
+          checking = undefined;
+          onStatus('idle');
+        });
+      return checking;
+    },
+    restart: () => Promise.reject(new Error(`Update Nod with your package manager: ${command}`)),
+    dispose() {
+      disposed = true;
+      controller.abort();
+      return checking?.catch(() => {});
+    },
+  };
+}
+
+export async function macInstallerRunning(label) {
+  const { stdout } = await promisify(execFile)('/bin/launchctl', ['list', label], {
+    timeout: 5_000,
+  }).catch((error) => {
+    if (error.code === 113) return { stdout: '' };
+    throw error;
+  });
+  return /^\t"PID" = \d+;$/m.test(stdout);
+}
+
 export function startDesktopUpdateChecks({
   check,
   powerMonitor,
+  defer = false,
   interval = 6 * 60 * 60 * 1000,
-  retry = 15 * 60 * 1000,
+  retry = 60_000,
 }) {
   let timer;
   let failures = 0;
@@ -520,7 +597,7 @@ export function startDesktopUpdateChecks({
       const delay = resumePending
         ? 0
         : failures
-          ? Math.min(interval, retry * 2 ** (failures - 1))
+          ? Math.min(interval, 15 * 60_000, retry * 2 ** Math.min(failures - 1, 10))
           : interval;
       resumePending = false;
       due = Date.now() + delay;
@@ -531,12 +608,17 @@ export function startDesktopUpdateChecks({
     }
   };
   const resume = () => {
-    if (Date.now() < due || stopped) return;
+    if (stopped || (!failures && Date.now() < due)) return;
     if (pending) resumePending = true;
     else void run();
   };
   powerMonitor.on('resume', resume);
-  void run();
+  if (defer) {
+    const delay = 15 * 60_000;
+    due = Date.now() + delay;
+    timer = setTimeout(run, delay);
+    timer.unref?.();
+  } else void run();
   return () => {
     stopped = true;
     clearTimeout(timer);

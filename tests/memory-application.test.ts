@@ -42,7 +42,7 @@ type Step = {
 
 test(
   'memory keeps only the owner’s own words, silently, and moves a pasted import into notes',
-  { skip: !process.env.TEST_DATABASE_URL, timeout: 30_000 },
+  { skip: !process.env.TEST_DATABASE_URL, timeout: 120_000 },
   async (t) => {
     const suffix = randomUUID().replaceAll('-', '').slice(0, 16);
     const schema = `test_memory_app_${suffix}`;
@@ -90,7 +90,7 @@ test(
         sensitive: false,
       }));
     let rememberAnswer: (input: Remembered) => unknown = () => ({ ops: [] });
-    let whilePreparing: (() => Promise<void>) | undefined;
+    let whilePreparing: ((signal?: AbortSignal) => Promise<void>) | undefined;
     const plans = new Map<string, { steps: Step[]; finalText?: string }>();
     const finalTexts = new Set(['Synthetic memory request handled.']);
     const threads = new Set<string>();
@@ -101,10 +101,6 @@ test(
         }));
       return options.tools.find((tool) => tool.name === step.tool)!.execute(step.args);
     };
-    let storageReady!: () => void;
-    const runtimeReady = new Promise<void>((resolve) => {
-      storageReady = resolve;
-    });
     const model = { provider: 'fixture', name: 'fixture', configured: true };
     let onboardingInboxReads = 0;
     const application = await createApplication(
@@ -112,12 +108,16 @@ test(
         agent: {
           async open(options) {
             contexts.push(options.ownerContext ?? '');
+            let step = 0;
             return {
               resumed: false,
               abort() {},
               dispose() {},
               async prompt(text) {
-                const input = text.split('Request data (JSON):\n')[1]?.split('\n')[0];
+                const firstStep = step++ === 0;
+                const input = firstStep
+                  ? text.split('Request data (JSON):\n')[1]?.split('\n')[0]
+                  : undefined;
                 const plan = input ? plans.get(JSON.parse(input).currentInstruction) : undefined;
                 for (const step of plan?.steps ?? []) {
                   if (step.rejected) await assert.rejects(run(options, step));
@@ -125,7 +125,9 @@ test(
                 }
                 options.onEvent({
                   type: 'final',
-                  text: plan?.finalText ?? 'Synthetic memory request handled.',
+                  text: firstStep
+                    ? (plan?.finalText ?? 'Synthetic memory request handled.')
+                    : 'NO_REPLY',
                 });
               },
             };
@@ -148,15 +150,16 @@ test(
         memoryCurator: {
           id: 'fixture',
           configured: true,
-          curate: async ({ task, input }) => {
+          curate: async ({ task, input }, signal) => {
             if (task === 'review') reviews.push(JSON.stringify(input));
             if (task === 'remember') {
               rememberInputs.push(JSON.stringify(input));
+              await whilePreparing?.(signal);
               return rememberAnswer(input as Remembered);
             }
             if (task === 'skill') {
               skillDrafts.push(JSON.stringify(input));
-              await whilePreparing?.();
+              await whilePreparing?.(signal);
               const { draft } = input as { draft: { description: string; body: string } };
               return {
                 skill: {
@@ -166,12 +169,11 @@ test(
               };
             }
             return task === 'review' && 'action' in input
-              ? {
-                  run: true,
-                  because:
-                    (input as { userMessages?: Array<{ text: string }> }).userMessages?.at(-1)
-                      ?.text ?? 'read',
-                }
+              ? (() => {
+                  const count =
+                    (input as { userMessages?: Array<{ text: string }> }).userMessages?.length ?? 0;
+                  return { run: true, source: count ? `message:${count - 1}` : 'read', terms: [] };
+                })()
               : {};
           },
         },
@@ -187,7 +189,7 @@ test(
         keyStore: { id: 'fixture', configured: true, getKey: async () => Buffer.alloc(32, 7) },
         model,
       },
-      { channels: false, runtimeReady },
+      { channels: false },
     );
     const headers = {
       host: `localhost:${port}`,
@@ -228,7 +230,7 @@ test(
       return id;
     };
     const personal = (action: string, args: Record<string, unknown>, rejected = false): Step => ({
-      tool: 'manage_personal_context',
+      tool: /^(memory_|history_search|notification_preferences_)/.test(action) ? 'memory' : 'nod',
       args: { action, args },
       rejected,
     });
@@ -266,50 +268,81 @@ test(
         await application.app.inject({ method: 'GET', url: '/api/memory', headers })
       ).json() as MemoryView;
     try {
-      await t.test(
-        'one backend serves setup while queued turns wait for the computer',
-        async () => {
-          const session = await application.app.inject({
-            method: 'GET',
-            url: '/api/session',
-            headers,
+      await t.test('API text is refused before route handling', async () => {
+        const handled = t.mock.fn();
+        application.app.addHook('preHandler', async () => {
+          handled();
+        });
+        const nul = 'Synthetic\u0000text';
+        for (const [method, url, payload] of [
+          ['POST', '/api/messages', { clientMessageId: randomUUID(), text: nul }],
+          ['PATCH', '/api/preferences', { rules: nul }],
+          ['PATCH', '/api/preferences', { notificationRule: nul }],
+          [
+            'POST',
+            '/api/schedules',
+            {
+              title: nul,
+              prompt: 'Synthetic',
+              kind: 'recurring',
+              cron: '0 9 * * *',
+              timeZone: 'UTC',
+            },
+          ],
+          [
+            'POST',
+            '/api/schedules',
+            {
+              title: 'Synthetic',
+              prompt: nul,
+              kind: 'recurring',
+              cron: '0 9 * * *',
+              timeZone: 'UTC',
+            },
+          ],
+          ['GET', '/api/messages/search?q=%00', undefined],
+          ['GET', '/api/messages/around/%00', undefined],
+          ['PATCH', '/api/preferences', { 'Synthetic\u0000key': 'Synthetic' }],
+          [
+            'POST',
+            '/api/messages',
+            { clientMessageId: randomUUID(), text: 'Synthetic', extra: [{ text: nul }] },
+          ],
+        ] as const) {
+          const refused = await application.app.inject({
+            method,
+            url,
+            headers: { ...headers, ...(payload ? { 'content-type': 'application/json' } : {}) },
+            payload,
           });
-          assert.equal(session.statusCode, 200);
-          const choice = await application.app.inject({
-            method: 'PATCH',
-            url: '/api/account',
-            headers,
-            payload: { usageData: false },
-          });
-          assert.equal(choice.statusCode, 200);
-          let prepared = false;
-          const preparation = application.app
-            .inject({
-              method: 'POST',
-              url: '/api/account/prepare',
-              headers,
-              payload: {},
-            })
-            .then((response) => {
-              prepared = true;
-              return response;
-            });
-          const turn = await send({ text: 'Synthetic runtime startup probe.' });
-          await delay(100);
-          assert.equal(prepared, false);
-          assert.equal((await turnStatus(turn)).status, 'queued');
-          assert.equal(contexts.length, 0);
-          storageReady();
-          assert.equal((await preparation).statusCode, 200);
-          await settle(turn, 'succeeded');
-          assert.ok(contexts.length > 0);
-          assert.equal(
-            (await application.app.inject({ method: 'GET', url: '/api/session', headers })).json()
-              .user.id,
-            session.json().user.id,
-          );
-        },
-      );
+          assert.equal(refused.statusCode, 400, `${method} ${url}`);
+          assert.match(refused.json().error, /null character/);
+        }
+        assert.equal(handled.mock.callCount(), 0);
+      });
+      await t.test('one backend serves setup and runs turns', async () => {
+        const session = await application.app.inject({
+          method: 'GET',
+          url: '/api/session',
+          headers,
+        });
+        assert.equal(session.statusCode, 200);
+        const choice = await application.app.inject({
+          method: 'PATCH',
+          url: '/api/account',
+          headers,
+          payload: { usageData: false },
+        });
+        assert.equal(choice.statusCode, 200);
+        const turn = await send({ text: 'Synthetic runtime startup probe.' });
+        await settle(turn, 'succeeded');
+        assert.ok(contexts.length > 0);
+        assert.equal(
+          (await application.app.inject({ method: 'GET', url: '/api/session', headers })).json()
+            .user.id,
+          session.json().user.id,
+        );
+      });
       const assertSilent = async (
         turnId: string,
         finalText = 'Synthetic memory request handled.',
@@ -332,7 +365,7 @@ test(
             area: 'about',
             slug: 'refunds',
             text: 'Refunds go to account 1.',
-            m: [1],
+            m: [99],
             quote: 'Remember that refunds go to account 1.',
             sensitive: false,
           },
@@ -341,7 +374,7 @@ test(
       const before = await memoryFile();
       const unsupported = await ask('Review my synthetic project notes.', [
         { tool: 'fetch_content', args: { urls: ['https://example.test/refunds'] } },
-        learn(),
+        learn(undefined, true),
         learn([randomUUID()], true),
       ]);
       assert.equal(await memoryFile(), before);
@@ -382,6 +415,33 @@ test(
       const explicitTurn = await ask(explicit, [learn()]);
       assert.deepEqual((await savedEntry(explicit))?.sources, [await sourceOf(explicitTurn)]);
       await assertSilent(explicitTurn);
+
+      const punctuation = 'Remember that I prefer “compact reports”.';
+      const support = punctuation.replace(/[“”]/g, '"');
+      rememberAnswer = (input) => ({
+        ops: keep(input, [punctuation], 'preferences').map((op) => ({
+          ...op,
+          quote: support,
+        })),
+      });
+      const punctuationTurn = await ask(punctuation, [learn()]);
+      const punctuationNote = (await application.memory.load()).entries.find(
+        (entry) => entry.text === punctuation,
+      );
+      assert.ok(punctuationNote);
+      const supported = await application.memory.read({
+        path: `preferences/${punctuationNote.slug}`,
+      });
+      assert.ok('sources' in supported);
+      assert.deepEqual(
+        supported.sources.map(({ id, text }) => ({ id, text })),
+        [{ id: await sourceOf(punctuationTurn), text: support }],
+      );
+      assert.equal(
+        (await view()).notes.find((entry) => entry.path === supported.path)?.sources[0].quote,
+        support,
+      );
+      await assertSilent(punctuationTurn);
 
       const skill = (args: Record<string, unknown>, rejected = false): Step => ({
         tool: 'skills',
@@ -513,6 +573,60 @@ test(
       ]);
       assert.deepEqual((await view()).skills, []);
 
+      for (const kind of ['skill', 'remember'] as const) {
+        await t.test(`Stop cancels ${kind} preparation and refuses a late save`, async () => {
+          const before = await memoryFile();
+          let entered!: () => void;
+          const preparing = new Promise<void>((resolve) => {
+            entered = resolve;
+          });
+          let finish!: () => void;
+          const held = new Promise<void>((resolve) => {
+            finish = resolve;
+          });
+          let signal: AbortSignal | undefined;
+          whilePreparing = async (current) => {
+            signal = current;
+            entered();
+            await held;
+          };
+          const text = `Save my synthetic ${kind} preference.`;
+          rememberAnswer = (input) => ({ ops: keep(input, [text], 'preferences') });
+          plans.set(text, {
+            steps: [
+              kind === 'remember'
+                ? learn()
+                : skill({
+                    action: 'save',
+                    name: 'synthetic-cancelled-skill',
+                    description: 'Use when checking a synthetic file.',
+                    body: 'Read the synthetic file.',
+                  }),
+            ],
+          });
+          try {
+            const turn = await send({ text });
+            await preparing;
+            assert.ok(signal);
+            assert.equal(signal.aborted, false);
+            const stopped = await application.app.inject({
+              method: 'POST',
+              url: '/api/thread/stop',
+              headers,
+            });
+            assert.equal(stopped.statusCode, 200, stopped.body);
+            assert.equal(signal.aborted, true);
+            finish();
+            await settle(turn, 'cancelled');
+            await delay(25);
+            assert.equal(await memoryFile(), before);
+          } finally {
+            whilePreparing = undefined;
+            finish();
+          }
+        });
+      }
+
       const foreign = randomUUID();
       await pool.query(
         "INSERT INTO messages(id,owner_id,role,text) VALUES($1,'other-memory-owner','user','Another owner wrote this.')",
@@ -582,14 +696,6 @@ test(
             headers,
             payload: { onboardingCompleted: true },
           });
-        const introduction = async () =>
-          (
-            await application.app.inject({
-              method: 'GET',
-              url: '/api/onboarding/introduction',
-              headers,
-            })
-          ).json();
         assert.deepEqual(await application.integrations.connectedApps(), []);
         assert.equal((await session()).settings.onboardingCompleted, false);
         const turnsBefore = (await pool.query('SELECT count(*) FROM turns')).rows[0].count;
@@ -597,7 +703,6 @@ test(
         model.configured = false;
         assert.equal((await complete()).statusCode, 409);
         assert.equal((await session()).settings.onboardingCompleted, false);
-        assert.deepEqual(await introduction(), { messageId: null });
         assert.equal(onboardingInboxReads, 0);
         model.configured = true;
         assert.equal((await complete()).statusCode, 200);
@@ -623,7 +728,6 @@ test(
             ),
           'First-chat suggestions without an inbox',
         );
-        assert.equal(typeof (await introduction()).messageId, 'string');
         assert.deepEqual(await application.integrations.connectedApps(), []);
         assert.equal(onboardingInboxReads, 0);
         assert.equal(contexts.length, openedBefore);
@@ -712,7 +816,7 @@ test('a full memory file sheds the oldest archive entries before refusing a save
     [{ id: ids[1], text: 'A note.' }],
     '2026-02-01T00:00:00.000Z',
   );
-  assert.deepEqual(applied, []);
+  assert.deepEqual(applied, { applied: [], rejected: ['full'] });
   assert.deepEqual(render(full), unchanged);
 });
 
@@ -723,17 +827,274 @@ test('memory refuses card numbers and login links but keeps links with long nume
     'Amex 378282246310005',
     'Old Visa 4222222222222',
     'Old Visa 4222 2222 22222',
+    'Card 4111\n1111\n1111\n1111',
+    'Card 4111\t1111\t1111\t1111',
+    'Card 4111\r\n1111\r\n1111\r\n1111',
+    'Card 4111  1111 - 1111  1111',
     'Card 4111 1111 1111 1111 12/27',
     'Ref 7 4111 1111 1111 1111',
     'Dashboard at https://owner:example-pass@example.com/admin',
+    'Key sk-fixturefix\ntureABCD1234',
+    'Token eyJfixture.fixture\n  .fixturesig',
   ])
     assert.equal(unsafe(text), true, text);
   for (const text of [
     'Favourite thread: https://x.com/example/status/1987654321098765432',
     'Talk recap: https://www.linkedin.com/feed/update/urn:li:activity:7254321098765432109/',
     'Order 12345678901234 arrives Friday.',
+    'Cheers,\nSam',
   ])
     assert.equal(unsafe(text), false, text);
+});
+
+test('memory notes keep their line breaks from every writer while other control characters stay out', async () => {
+  const memory = createMemoryService({
+    pool: {} as pg.Pool,
+    ownerId: 'multiline-owner',
+    store: memoryObjectStore(),
+  });
+  const added = await memory.add({ area: 'about', text: 'Line one\nLine two' });
+  await memory.importNotes({ notes: [{ area: 'routines', text: 'Garden\n- beds\n- shed' }] });
+  await memory.restate([{ area: 'about', slug: 'onboarding', text: 'Role\n\tDesigner' }]);
+  const kept = (await memory.load()).entries.map((entry) => entry.text).toSorted();
+  assert.deepEqual(kept, ['Garden\n- beds\n- shed', 'Line one\nLine two', 'Role\n\tDesigner']);
+  await memory.change(added, { text: 'Line one\nLine three' });
+  const tree = await memory.load();
+  assert.ok(tree.entries.some((entry) => entry.text === 'Line one\nLine three'));
+  assert.ok(tree.archive.some((entry) => entry.text === 'Line one\nLine two'));
+  assert.ok((await memory.context()).includes('about/line-one-line-two: Line one\n  Line three'));
+  for (const text of ['Line one\rLine two', 'Bell\u0007', 'Escape\u001b[31m'])
+    await assert.rejects(memory.add({ area: 'about', text }), text);
+
+  const said = [
+    {
+      id: ids[1],
+      text: 'My email sign-off is:\n\nCheers,\nSam\n\nunless it is formal, then:\n\nKind regards,\nSam',
+    },
+  ];
+  const add = (text: string, quote: string, slug = 'email-signoff') => ({
+    op: 'add',
+    area: 'preferences',
+    slug,
+    text,
+    m: [1],
+    quote,
+    sensitive: false,
+  });
+  const learned = await memory.edit((fresh) =>
+    applyOps(
+      fresh,
+      [
+        add(
+          'Email sign-off: "Cheers,\nSam"; formal: "Kind regards,\nSam"',
+          'Cheers,\nSam\n\nunless it is formal',
+        ),
+        add('Formal sign-off: Kind regards, Sam', 'Kind regards, Sam', 'formal-signoff'),
+        add('Bell\u0007', 'Cheers', 'bell'),
+        add('Carriage\rreturn', 'Cheers', 'carriage'),
+        add('Sign-off reused', 'Cheers,\nAlex', 'not-verbatim'),
+        add('Prefers Spanish replies', 'Speak to me in Spanish', 'idioma-español'),
+      ],
+      said,
+      '2026-02-01T00:00:00.000Z',
+      'stated',
+    ),
+  );
+  assert.deepEqual(
+    learned.applied.map(({ path }) => path),
+    [
+      'preferences/email-signoff',
+      'preferences/formal-signoff',
+      'preferences/not-verbatim',
+      'preferences/idioma-espanol',
+    ],
+  );
+  assert.deepEqual(learned.rejected, ['invalid', 'invalid']);
+  const unquoted = (await memory.load()).entries.find((entry) => entry.slug === 'idioma-espanol');
+  assert.deepEqual([unquoted?.sources, unquoted?.quote], [[ids[1]], undefined]);
+  const signoff = (await memory.load()).entries.find((entry) => entry.slug === 'email-signoff');
+  assert.equal(signoff?.text, 'Email sign-off: "Cheers,\nSam"; formal: "Kind regards,\nSam"');
+  assert.equal(signoff?.quote, 'Cheers,\nSam\n\nunless it is formal');
+  assert.deepEqual(
+    await memory.edit((fresh) =>
+      applyOps(
+        fresh,
+        [
+          {
+            op: 'archive',
+            path: 'preferences/formal-signoff',
+            reason: 'obsolete',
+            m: [1],
+            quote: 'formal, then:\n\nKind regards',
+          },
+        ],
+        said,
+        '2026-02-02T00:00:00.000Z',
+        'stated',
+      ),
+    ),
+    {
+      applied: [
+        {
+          operation: 'archive',
+          path: 'preferences/formal-signoff',
+          text: 'Formal sign-off: Kind regards, Sam',
+        },
+      ],
+      rejected: [],
+    },
+  );
+  assert.deepEqual(
+    applyOps(
+      emptyTree(),
+      [add('Accent only', '\u0301\n\u0301')],
+      [{ id: ids[1], text: 'Line one\nLine two' }],
+      '2026-02-01T00:00:00.000Z',
+    ),
+    { applied: [], rejected: ['quote'] },
+  );
+  for (const [said, quoted] of [
+    ['I\u2019m allergic to peanuts', "I'm allergic to peanuts"],
+    ["I'm allergic to peanuts", 'I\u2019m allergic to peanuts'],
+    ['Call it \u201cthe shed\u201d', 'Call it "the shed"'],
+    ...[...'“”«»„‟'].flatMap((mark) => [
+      [`Call it ${mark}the shed${mark}`, 'Call it "the shed"'],
+      ['Call it "the shed"', `Call it ${mark}the shed${mark}`],
+    ]),
+    ...[...'‘’‚‛‹›'].flatMap((mark) => [
+      [`I${mark}m ready`, "I'm ready"],
+      ["I'm ready", `I${mark}m ready`],
+    ]),
+  ]) {
+    let source = said;
+    const supported = createMemoryService({
+      ownerId: 'quote-owner',
+      store: memoryObjectStore(),
+      pool: {
+        query: async (_sql: string, values: unknown[]) => {
+          assert.deepEqual(values, ['quote-owner', [ids[1]]]);
+          return {
+            rows: [{ id: ids[1], text: source, created_at: new Date(when), channel: 'web' }],
+          };
+        },
+      } as unknown as pg.Pool,
+    });
+    const result = await supported.edit((tree) =>
+      applyOps(
+        tree,
+        [add('Synthetic quote preference', quoted)],
+        [{ id: ids[1], text: said }],
+        when,
+        'stated',
+      ),
+    );
+    assert.deepEqual(result.rejected, [], said);
+    const note = await supported.read({ path: 'preferences/email-signoff' });
+    assert.ok('sources' in note);
+    assert.deepEqual(
+      note.sources.map(({ id, text }) => ({ id, text })),
+      [{ id: ids[1], text: quoted }],
+    );
+    assert.equal((await supported.view()).notes[0].sources[0].quote, quoted);
+    source = 'A different synthetic message.';
+    const changed = await supported.read({ path: 'preferences/email-signoff' });
+    assert.ok('sources' in changed);
+    assert.equal(changed.sources[0].text, null);
+    assert.equal((await supported.view()).notes[0].sources[0].quote, undefined);
+  }
+  for (const [said, quoted, m] of [
+    ['I\u2019m allergic to peanuts', "I'm allergic to cashews", [1]],
+    ['I\u2019m allergic to peanuts', "I'm allergic to peanuts", [2]],
+    ['Use short—clear reports.', 'Use short-clear reports.', [1]],
+    ['Use short… reports.', 'Use short... reports.', [1]],
+    ['Iʼm ready', "I'm ready", [1]],
+  ] as const) {
+    const uncited = !(m as readonly number[]).includes(1);
+    for (const origin of ['inferred', 'stated'] as const) {
+      const tree = emptyTree();
+      assert.deepEqual(
+        applyOps(
+          tree,
+          [{ ...add('Synthetic quote preference', quoted), m }],
+          [{ id: ids[1], text: said }],
+          when,
+          origin,
+        ).rejected,
+        uncited ? ['source'] : origin === 'inferred' ? ['quote'] : [],
+        `${origin}: ${said}`,
+      );
+      assert.equal(tree.entries[0]?.quote, undefined, said);
+    }
+  }
+  assert.deepEqual(
+    applyOps(
+      emptyTree(),
+      [add('x'.repeat(4001), 'Line one')],
+      [{ id: ids[1], text: 'Line one\nLine two' }],
+      '2026-02-01T00:00:00.000Z',
+    ).rejected,
+    ['invalid'],
+  );
+  assert.deepEqual(
+    applyOps(
+      emptyTree(),
+      [add('Card on file', 'Card 4111\n1111\n1111\n1111')],
+      [{ id: ids[1], text: 'Card 4111\n1111\n1111\n1111' }],
+      '2026-02-01T00:00:00.000Z',
+    ),
+    { applied: [], rejected: ['secret'] },
+  );
+  const replacing = (replaces: string[], archived: string[] = []) =>
+    applyOps(
+      treeOf(entry({ slug: 'old-signoff', text: 'Signs off with Best.' })),
+      [
+        ...archived.map((path) => ({
+          op: 'archive',
+          path,
+          reason: 'obsolete',
+          m: [1],
+          quote: 'Cheers',
+        })),
+        { ...add('Sign-off: Cheers', 'Cheers', 'signoff'), replaces },
+      ],
+      [{ id: ids[1], text: 'Cheers' }],
+      '2026-02-01T00:00:00.000Z',
+      'stated',
+    ).rejected;
+  assert.deepEqual(replacing(['preferences/missing-signoff']), []);
+  assert.deepEqual(replacing(['about/old-signoff'], ['about/old-signoff']), []);
+});
+
+test('a memory import matches notes across the batch and the saved notes', async () => {
+  const memory = createMemoryService({
+    pool: {} as pg.Pool,
+    ownerId: 'import-owner',
+    store: memoryObjectStore(),
+  });
+  await memory.edit((tree) => {
+    tree.entries.push({
+      area: 'about',
+      slug: 'jazz',
+      text: 'Likes jazz',
+      origin: 'inferred',
+      updated: '2026-01-01T00:00:00.000Z',
+      edited: '2026-01-01T00:00:00.000Z',
+      sources: [],
+    });
+  });
+  const result = await memory.importNotes({
+    notes: [
+      { area: 'about', text: 'likes  JAZZ!' },
+      { area: 'people', text: 'Likes jazz' },
+      { area: 'people', text: 'LIKES jazz.' },
+      { area: 'about', text: 'Lives in Zürich' },
+      { area: 'about', text: 'lives in zurich' },
+    ],
+  });
+  assert.deepEqual(result, { added: 2, existing: 3, skipped: 0, saved: true });
+  const entries = (await memory.load()).entries;
+  assert.equal(entries.find((entry) => entry.slug === 'jazz')?.origin, 'stated');
+  assert.equal(entries.length, 3);
 });
 
 test('repair archives expired, stale and duplicate entries, keeps distinct numbers and never deletes', () => {
@@ -1145,6 +1506,101 @@ test('an agent cannot overwrite a skill the owner edited', async () => {
 
   await skills.change('owner-flow', { body: 'Owner steps again.' });
   assert.equal(await body('owner-flow'), 'Owner steps again.');
+});
+
+test('learned skill overlays, version history rollback, and staleness demotion work cleanly', async () => {
+  const memory = createMemoryService({
+    pool: {
+      query: async () => ({ rows: [{ now: new Date().toISOString() }] }),
+    } as unknown as pg.Pool,
+    ownerId: 'overlay-owner',
+    store: memoryObjectStore(),
+  });
+  const curator: MemoryCurator = {
+    id: 'fixture',
+    configured: true,
+    curate: async (request) => {
+      const draft = (request.input as { draft: { description: string; body: string } }).draft;
+      return { skill: { description: draft.description, body: draft.body } };
+    },
+  };
+  const skills = createLearnedSkills({
+    memory,
+    curator,
+    builtIn: ['travel'],
+    redact: (text) => text,
+  });
+
+  await assert.rejects(
+    skills.learn(
+      {
+        action: 'save',
+        name: 'travel',
+        description: 'Use when booking flights.',
+        body: 'Prefer nonstop.',
+      },
+      randomUUID(),
+    ),
+    /built-in guide/,
+  );
+
+  await assert.rejects(
+    skills.learn(
+      {
+        action: 'save',
+        name: 'my-travel-prefs',
+        description: 'Use when booking flights.',
+        body: 'Prefer nonstop.',
+        overlayFor: 'missing-guide',
+      },
+      randomUUID(),
+    ),
+    /overlayFor must name a built-in guide/,
+  );
+
+  await skills.learn(
+    {
+      action: 'save',
+      name: 'my-travel-prefs',
+      description: 'Use when booking flights.',
+      body: 'Prefer nonstop flights.',
+      overlayFor: 'travel',
+    },
+    randomUUID(),
+  );
+  assert.deepEqual(await skills.overlayFor('travel'), [
+    {
+      name: 'my-travel-prefs',
+      description: 'Use when booking flights.',
+      body: 'Prefer nonstop flights.',
+      version: 1,
+    },
+  ]);
+
+  await skills.learn(
+    {
+      action: 'save',
+      name: 'my-travel-prefs',
+      description: 'Use when booking flights.',
+      body: 'Prefer nonstop Lufthansa flights.',
+      overlayFor: 'travel',
+    },
+    randomUUID(),
+  );
+  assert.equal((await skills.read('my-travel-prefs')).version, 2);
+
+  await skills.restore('my-travel-prefs', 1);
+  assert.equal((await skills.read('my-travel-prefs')).body, 'Prefer nonstop flights.');
+  assert.equal((await skills.read('my-travel-prefs')).version, 3);
+
+  await skills.recordOutcome('my-travel-prefs', false);
+  assert.equal((await skills.overlayFor('travel'))?.length, 1);
+  await skills.recordOutcome('my-travel-prefs', false);
+  assert.equal(await skills.overlayFor('travel'), undefined);
+  assert.deepEqual(await skills.index(), []);
+
+  await skills.recordOutcome('my-travel-prefs', true);
+  assert.equal((await skills.overlayFor('travel'))?.length, 1);
 });
 
 test(

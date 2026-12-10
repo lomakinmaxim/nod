@@ -1,6 +1,25 @@
 import { createHash } from 'node:crypto';
+import { createRequire } from 'node:module';
 import { isIP } from 'node:net';
-import { findPhoneNumbersInText, type CountryCode } from 'libphonenumber-js/max';
+import type {
+  CountryCode,
+  findPhoneNumbersInText as FindPhoneNumbersInText,
+} from 'libphonenumber-js/max';
+import { addRedactionSpan, redactionMatches, type RedactionSpan } from './redaction-spans.ts';
+
+const requireModule = createRequire(import.meta.url);
+let phoneFinder: typeof FindPhoneNumbersInText | undefined;
+
+const unicodeDigit = /\p{Nd}/gu;
+
+function hasPhoneDigits(text: string) {
+  let digits = 0;
+  unicodeDigit.lastIndex = 0;
+  while (unicodeDigit.test(text)) {
+    if (++digits >= 5) return true;
+  }
+  return false;
+}
 
 export interface PersonalProfile {
   names: string[];
@@ -248,28 +267,43 @@ function valueEnd(text: string, start: number) {
   return primitive ? start + primitive[0].length : -1;
 }
 
-function personalValues(text: string) {
+function* personalValueRanges(text: string) {
   const key = /"((?:[^"\\]|\\.){1,60})"\s*:\s*/g;
-  let result = '';
-  let offset = 0;
   for (let match = key.exec(text); match; match = key.exec(text)) {
     if (!personalKey(match[1])) continue;
     const start = match.index + match[0].length;
     const end = valueEnd(text, start);
     if (end < 0 || ['null', '""', '[]', '{}'].includes(text.slice(start, end))) continue;
+    yield { start, end };
+    key.lastIndex = end;
+  }
+}
+
+function personalValues(text: string) {
+  let result = '';
+  let offset = 0;
+  for (const { start, end } of personalValueRanges(text)) {
     result += text.slice(offset, start) + '"[personal]"';
     offset = end;
-    key.lastIndex = end;
   }
   return result + text.slice(offset);
 }
 
-function phones(text: string, region?: string) {
-  let result = text;
-  const found = findPhoneNumbersInText(text, {
+function phoneMatches(text: string, region?: string) {
+  if (!hasPhoneDigits(text)) return [];
+  phoneFinder ??= (
+    requireModule('libphonenumber-js/max') as {
+      findPhoneNumbersInText: typeof FindPhoneNumbersInText;
+    }
+  ).findPhoneNumbersInText;
+  return phoneFinder(text, {
     ...(region ? { defaultCountry: region as CountryCode } : {}),
   });
-  for (const match of found.reverse())
+}
+
+function phones(text: string, region?: string) {
+  let result = text;
+  for (const match of phoneMatches(text, region).reverse())
     result = result.slice(0, match.startsAt) + '[phone]' + result.slice(match.endsAt);
   return result;
 }
@@ -290,22 +324,60 @@ function ownerNames(names: string[]) {
     : null;
 }
 
-function replaceValid(match: string, replacement: string, valid?: (match: string) => boolean) {
-  if (!valid) return replacement;
+function validPrefixEnd(match: string, valid?: (match: string) => boolean) {
+  if (!valid) return match.length;
   for (let end = match.length; end > 0; end--)
-    if ((end === match.length || /[ -]/.test(match[end])) && valid(match.slice(0, end)))
-      return replacement + match.slice(end);
-  return match;
+    if ((end === match.length || /[ -]/.test(match[end])) && valid(match.slice(0, end))) return end;
+  return 0;
+}
+
+function replaceValid(match: string, replacement: string, valid?: (match: string) => boolean) {
+  const end = validPrefixEnd(match, valid);
+  return end ? replacement + match.slice(end) : match;
+}
+
+function profileRegion(profile: PersonalProfile) {
+  return profile.region && /^[A-Z]{2}$/.test(profile.region) ? profile.region : undefined;
 }
 
 export function createPersonalDataRedactor(profile: PersonalProfile) {
   const names = ownerNames(profile.names);
-  const region = profile.region && /^[A-Z]{2}$/.test(profile.region) ? profile.region : undefined;
+  const region = profileRegion(profile);
   return (input: string) => {
     let text = personalValues(input);
     for (const [pattern, replacement, valid] of detectors)
       text = text.replace(pattern, (match) => replaceValid(match, replacement, valid));
     text = phones(text, region);
     return names ? text.replace(names, '[owner]') : text;
+  };
+}
+
+export function createPersonalDataSpans(profile: PersonalProfile) {
+  const names = ownerNames(profile.names);
+  const region = profileRegion(profile);
+  return (input: string) => {
+    const spans: RedactionSpan[] = [];
+    for (const { start, end } of personalValueRanges(input))
+      addRedactionSpan(spans, start, end, '"[personal]"');
+    for (const [pattern, replacement, valid] of detectors)
+      redactionMatches(
+        input,
+        pattern,
+        (match) => {
+          const end = validPrefixEnd(match[0], valid);
+          addRedactionSpan(spans, match.index, match.index + end, replacement);
+        },
+        true,
+      );
+    for (const match of phoneMatches(input, region))
+      addRedactionSpan(spans, match.startsAt, match.endsAt, '[phone]');
+    if (names)
+      redactionMatches(
+        input,
+        names,
+        (match) => addRedactionSpan(spans, match.index, match.index + match[0].length, '[owner]'),
+        true,
+      );
+    return spans;
   };
 }

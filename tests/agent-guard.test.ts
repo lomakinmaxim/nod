@@ -6,15 +6,24 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import test from 'node:test';
+import test, { describe } from 'node:test';
 import type { Pool } from 'pg';
 import { Compile } from 'typebox/compile';
+import { validateToolArguments } from '@earendil-works/pi-ai';
 import { unified } from 'unified';
 import remarkParse from 'remark-parse';
-import { appConfirmation } from '../src/ports/agent.ts';
+import {
+  appConfirmation,
+  ContextLimitError,
+  ModelRequestError,
+  InvalidToolCallsError,
+  OutputLimitError,
+  ToolFailureError,
+} from '../src/ports/agent.ts';
 import type {
   Agent,
   AgentEvent,
+  AgentImage,
   AgentToolResult,
   AgentSessionOptions,
   AgentTool,
@@ -22,14 +31,16 @@ import type {
 } from '../src/ports/agent.ts';
 import { createSkillLibrary } from '../src/providers/pi/skills.ts';
 import { createDocumentation } from '../src/server/documentation.ts';
-import { coreSkills } from '../src/runtime/prompt.ts';
+import { coreSkills, forgetSentMemory, unsentMemory } from '../src/runtime/prompt.ts';
+import type { MemoryBrief } from '../src/ports/memory-recall.ts';
 import { localResultTimes } from '../src/runtime/time-context.ts';
-import { personalActions, toolDefinitions } from '../src/runtime/tools.ts';
+import { memoryActions, nodActions, toolDefinitions } from '../src/runtime/tools.ts';
 import { createAgentRuntime } from '../src/runtime/index.ts';
 import {
   inlineAppResult,
   privateEmailResult,
   mailCheckText,
+  noMailCheck,
   type MailCheck,
 } from '../src/server/integration-result.ts';
 import { untrustedBlock } from '../src/shared/untrusted.ts';
@@ -41,9 +52,66 @@ import { createMemoryRecall } from '../src/server/memory-recall.ts';
 import { createMemoryService } from '../src/server/memory.ts';
 import type { Presentation } from '../src/shared/presentation.ts';
 import { appToolArgs, type AppTool } from '../src/server/app-reads.ts';
-import { withoutSchemaPatterns } from '../src/shared/json-schema.ts';
+import { providerToolSchema, withoutSchemaPatterns } from '../src/shared/json-schema.ts';
 import { sourceReadSchema } from '../src/shared/proactivity.ts';
 import { memoryObjectStore } from './fixtures/object-store.ts';
+import { createCommandRedactor, createErrorRedactor } from '../src/server/redaction.ts';
+import type { WorkspaceCommandRecord } from '../src/shared/execution.ts';
+
+test('only a terminal context failure requests a chat context restart', async (t) => {
+  for (const ending of [
+    'context',
+    'context-length',
+    'recovered',
+    'summary-access',
+    'quota',
+    'output',
+  ] as const)
+    await t.test(ending, async () => {
+      const run = () =>
+        fixture(async (_tools, emit) => {
+          emit({ type: 'message_start' });
+          if (ending === 'context-length' || ending === 'output') {
+            emit({
+              type: 'message_end',
+              status: 'incomplete',
+              contextExhausted: ending === 'context-length',
+            });
+            return;
+          }
+          emit({
+            type: 'error',
+            message:
+              ending === 'quota'
+                ? 'Synthetic quota exceeded.'
+                : 'Synthetic context window exceeded.',
+            contextExhausted: ending !== 'quota',
+          });
+          emit({ type: 'message_end', status: 'failed' });
+          if (ending === 'summary-access')
+            emit({ type: 'error', message: 'Compaction failed: HTTP 401 access denied.' });
+          if (ending === 'recovered') {
+            emit({ type: 'retry', model: 'Synthetic model', attempt: 1, attempts: 3 });
+            emit({ type: 'message_start' });
+            emit({ type: 'final', text: 'Synthetic recovered answer.' });
+            emit({ type: 'message_end', status: 'succeeded' });
+          }
+        });
+      if (ending === 'recovered') assert.equal((await run()).result.status, 'succeeded');
+      else
+        await assert.rejects(run, (error: unknown) => {
+          if (ending === 'context' || ending === 'context-length')
+            return error instanceof ContextLimitError;
+          if (ending === 'quota' || ending === 'summary-access')
+            return (
+              error instanceof ModelRequestError &&
+              !(error instanceof ContextLimitError) &&
+              error.message.includes(ending === 'quota' ? 'Synthetic quota exceeded.' : 'HTTP 401')
+            );
+          return error instanceof OutputLimitError && !(error instanceof ModelRequestError);
+        });
+    });
+});
 
 async function fixture(
   run: (
@@ -75,7 +143,7 @@ async function fixture(
     publish: async () => {
       throw new Error('Not used');
     },
-    requestCredential: async () => ({ url: '/credentials/fixture' }),
+    requestCredential: async () => ({ handoff: true }),
     integration: async () => ({}),
     manage: async () => ({}),
     ...overrides,
@@ -122,6 +190,31 @@ async function fixture(
     await runtime.dispose();
     await rm(directory, { recursive: true, force: true });
   }
+}
+
+function taskFixture(...[run, overrides = {}, runtimeOptions]: Parameters<typeof fixture>) {
+  return fixture(
+    async (tools, emit, options, request) => {
+      if (request.includes('without sending anything')) {
+        emit({ type: 'message_start' });
+        emit({ type: 'final', text: 'Synthetic task complete.' });
+        emit({ type: 'message_end', status: 'succeeded' });
+        return;
+      }
+      await run(tools, emit, options, request);
+    },
+    {
+      taskContext: {
+        id: randomUUID(),
+        title: 'Synthetic task',
+        brief: 'Do the synthetic task.',
+        doneWhen: 'The synthetic task is done.',
+        revision: 1,
+      },
+      ...overrides,
+    },
+    runtimeOptions,
+  );
 }
 
 async function call(tools: Map<string, AgentTool>, name: string, args: Record<string, unknown>) {
@@ -214,56 +307,94 @@ test('answer choices remain ordinary questions with runtime-owned IDs and bounde
   assert.equal(plain.result.answerChoices, undefined);
 });
 
-test('live status stays out of chat replies and removes known secrets', async () => {
-  const events: Array<{ type: string; summary: string }> = [];
-  const statuses = ['Finding flights back from Copenhagen', 'Comparing flight prices'];
-  let delegated = false;
-  const result = await fixture(
-    async (tools, emit, options) => {
-      if (options.parentRunId) {
-        assert.equal(tools.has('set_status'), false);
-        delegated = true;
-        emit({ type: 'final', text: 'The synthetic flight comparison is complete.' });
-        return;
-      }
-      const status = tools.get('set_status')!;
-      assert.ok(status.eager, 'Live status must be available before tool discovery.');
-      for (const prompt of [options.systemPrompt, options.compactInstructions?.systemPrompt])
-        assert.ok(
-          prompt?.includes(status.name),
-          'Every model context needs the status capability.',
-        );
-      await call(tools, 'set_status', { text: statuses[0] });
-      await call(tools, 'set_status', { text: statuses[1] });
-      await call(tools, 'set_status', { text: 'Checking synthetic-private-code' });
-      await assert.rejects(call(tools, 'set_status', { text: ' '.repeat(3) }));
-      await assert.rejects(call(tools, 'set_status', { text: 'x'.repeat(141) }));
-      await call(tools, 'delegate', {
-        title: 'Check synthetic flights',
-        instruction: 'Compare the two synthetic flight options.',
-      });
-      emit({ type: 'final', text: 'Two flights meet your budget.' });
+test('command output removes whole secrets before taking a bounded tail', async () => {
+  const secret = 'synthetic-boundary-private-value';
+  const output = `prefix ${secret} password=${'x'.repeat(64_000 - 10 - Math.floor(secret.length / 2))}`;
+  const records: WorkspaceCommandRecord[] = [];
+  await fixture(
+    async (_tools, emit, options) => {
+      for (const text of [
+        output,
+        `${'x'.repeat(100_000)}\n${secret}\nfinal-line`,
+        JSON.stringify({ name: 'password', value: 'synthetic-assigned-private-value' }),
+      ])
+        await options.runTool('bash', { command: `echo ${secret}` }, async () => ({
+          content: [{ type: 'text', text }],
+          exitCode: 0,
+        }));
+      emit({ type: 'final', text: 'Done' });
     },
     {
-      emit: async (type, summary) => {
-        events.push({ type, summary });
+      emit: async (_type, _summary, event) => {
+        if (event?.command) records.push(event.command);
       },
     },
-    { redactError: (text) => String(text).replaceAll('synthetic-private-code', '[redacted]') },
+    { redactCommand: createCommandRedactor([secret]), redactError: createErrorRedactor([secret]) },
   );
-  assert.equal(delegated, true);
-  assert.deepEqual(
-    events.filter(({ type }) => type === 'step').map(({ summary }) => summary),
-    [...statuses, 'Checking [redacted]'],
-  );
-  assert.deepEqual(result.replies, ['Two flights meet your budget.']);
-  assert.equal(result.result.status, 'succeeded');
-  await fixture(
-    async (tools) => {
-      assert.equal(tools.has('set_status'), false);
-    },
-    { background: true },
-  );
+  assert.equal(records[1]?.output, 'prefix [redacted] password=[redacted]');
+  assert.equal(records[3]?.output?.length, 16_000);
+  assert.match(records[3]!.output!, /^\[Earlier output omitted\]/);
+  assert.match(records[3]!.output!, /\[redacted\]\nfinal-line$/);
+  assert.equal(JSON.stringify(records).includes(secret.slice(-12)), false);
+  assert.equal(records[5]?.output, '{"name":"password","value":"[redacted]"}');
+});
+
+test('partial delivery continues across browser and app reads in chat and saved tasks', async () => {
+  for (const task of [false, true]) {
+    const delivered: string[] = [];
+    const first = 'The public plan costs EUR 12 per seat. The account price is not checked yet.';
+    const final = 'Your account price is EUR 10 per seat, so keep your current plan.';
+    let reads = 0;
+    const { result, aborted } = await fixture(
+      async (tools, _emit, options) => {
+        await call(tools, 'browser', { action: 'open', url: 'https://example.com/pricing' });
+        await call(tools, 'send_message', { text: first, intent: 'update' });
+        assert.deepEqual(delivered, [first]);
+        assert.equal(options.shouldStop(), false);
+        await call(tools, 'apps', {
+          action: 'READ_PLAN',
+          args: { plan_id: 'synthetic-plan' },
+        });
+        await call(tools, 'send_message', { text: final, intent: 'final' });
+        assert.equal(options.shouldStop(), true);
+      },
+      {
+        ...(task
+          ? {
+              background: true,
+              taskContext: {
+                id: randomUUID(),
+                title: 'Compare synthetic prices',
+                brief: 'Compare the public and account prices for the synthetic plan.',
+                doneWhen: 'Both prices are checked and the comparison is delivered.',
+                revision: 1,
+              },
+            }
+          : {}),
+        integration: async () => {
+          reads++;
+          assert.deepEqual(delivered, [first]);
+          return { pricePerSeat: 10, currency: 'EUR' };
+        },
+        reply: async (text) => {
+          delivered.push(text);
+        },
+      },
+      {
+        computer: fakeComputer({
+          act: async () => {
+            reads++;
+            assert.deepEqual(delivered, []);
+            return { url: 'https://example.com/pricing', text: 'EUR 12 per seat.' };
+          },
+        }),
+      },
+    );
+    assert.equal(reads, 2);
+    assert.deepEqual(delivered, [first, final]);
+    assert.equal(result.status, 'succeeded');
+    assert.equal(aborted, false);
+  }
 });
 
 test('native visual replies need no filler and deduplicate only identical content', async () => {
@@ -276,13 +407,26 @@ test('native visual replies need no filler and deduplicate only identical conten
     edges: [],
   };
   const updated = { ...visual, nodes: [{ id: 'finish', label: 'Finish' }] };
+  const choice = {
+    version: 1,
+    type: 'items',
+    title: 'Synthetic choice',
+    sources: [],
+    items: [{ title: 'One' }, { title: 'Two' }],
+    pick: { question: 'Which one?' },
+  };
   for (const background of [false, true]) {
     const delivered: Array<{ text: string; presentation?: Presentation }> = [];
+    const failures: Array<string | undefined> = [];
     const result = await fixture(
       async (tools, emit) => {
         await assert.rejects(call(tools, 'send_message', { text: '   ' }));
         await assert.rejects(
           call(tools, 'send_message', { text: '', presentation: { ...visual, nodes: [] } }),
+        );
+        await assert.rejects(
+          call(tools, 'send_message', { text: '', presentation: choice, intent: 'final' }),
+          /Unrecognized key: "pick"/,
         );
         const first = await call(tools, 'send_message', { text: '', presentation: visual });
         const repeated = await call(tools, 'send_message', { text: '  ', presentation: visual });
@@ -310,7 +454,19 @@ test('native visual replies need no filler and deduplicate only identical conten
           delivered.push({ text, ...(presentation ? { presentation } : {}) });
         },
       },
+      {
+        observe: (_turnId, event) => {
+          if (event.type === 'tool_end' && event.name === 'send_message')
+            failures.push(event.failure);
+        },
+      },
     );
+    assert.deepEqual(failures.slice(0, 3), [
+      'empty_message',
+      'invalid_presentation',
+      'invalid_presentation',
+    ]);
+    assert.ok(failures.slice(3).every((failure) => failure === undefined));
     assert.equal(result.result.status, 'succeeded');
     assert.deepEqual(delivered, [
       { text: '', presentation: visual },
@@ -319,6 +475,117 @@ test('native visual replies need no filler and deduplicate only identical conten
       ...(!background ? [{ text: 'An additional verified result.' }] : []),
     ]);
   }
+});
+
+test('a card still invalid after one correction is dropped so its text reaches the owner', async () => {
+  const delivered: Array<{ text: string; presentation?: Presentation }> = [];
+  const failures: Array<string | undefined> = [];
+  const invalid = {
+    type: 'items',
+    title: 'Synthetic options',
+    items: [
+      {
+        sub: 'Synthetic detail',
+        status: { label: 'Waiting', tone: 'waiting' },
+        image: { artifactId: randomUUID(), alt: 'Synthetic photo' },
+      },
+    ],
+  };
+  const result = await fixture(
+    async (tools, emit, options) => {
+      const first = await call(tools, 'send_message', {
+        text: 'The synthetic comparison is ready.',
+        presentation: invalid,
+      }).catch((error: unknown) => error);
+      assert.ok(first instanceof Error);
+      assert.match(first.message, /Invalid send_message arguments at \/presentation/);
+      assert.equal(options.shouldStop([{ name: 'send_message', error: first.message }]), false);
+      await assert.rejects(
+        call(tools, 'ask_user', {
+          question: 'Which synthetic option?',
+          presentation: invalid,
+        }),
+        /Invalid ask_user arguments at \/presentation/,
+      );
+      await assert.rejects(
+        call(tools, 'send_message', { text: ' ', presentation: invalid }),
+        /Invalid send_message arguments at \/presentation/,
+      );
+      const sent = await call(tools, 'send_message', {
+        text: 'The synthetic comparison is ready.',
+        presentation: invalid,
+        intent: 'final',
+      });
+      const receipt = JSON.parse(sent.content.find((part) => part.type === 'text')!.text);
+      assert.equal(receipt.delivered, true);
+      assert.equal(typeof receipt.note, 'string');
+      await assert.rejects(
+        call(tools, 'send_message', { text: 'A second synthetic answer.' }),
+        /final answer is already delivered/,
+      );
+      emit({ type: 'final', text: 'A trailing synthetic answer.' });
+    },
+    {
+      reply: async (text, _id, _replyTo, presentation) => {
+        delivered.push({ text, ...(presentation ? { presentation } : {}) });
+      },
+    },
+    {
+      observe: (_turnId, event) => {
+        if (event.type === 'tool_end' && event.name === 'send_message')
+          failures.push(event.failure);
+      },
+    },
+  );
+  assert.equal(result.result.status, 'succeeded');
+  assert.deepEqual(delivered, [
+    {
+      text: 'The synthetic comparison is ready.\n\nSynthetic options\nSynthetic detail\nWaiting\nSynthetic photo',
+    },
+  ]);
+  assert.deepEqual(failures, ['invalid_presentation', 'invalid_presentation', undefined]);
+});
+
+test('a dropped draft card keeps its message in the text, after an error that named every problem', async () => {
+  const delivered: Array<{ text: string; presentation?: Presentation }> = [];
+  const draft = {
+    version: 1,
+    type: 'draft',
+    title: 'Reply to the synthetic client',
+    sources: [],
+    to: [{ email: 'client@synthetic.example' }],
+    subject: 'Re: Synthetic proposal',
+    body: 'The synthetic price covers three screens.',
+  };
+  const result = await fixture(
+    async (tools, _emit, options) => {
+      const first = await call(tools, 'send_message', {
+        text: 'Saved. Not sent.',
+        presentation: draft,
+        intent: 'final',
+      }).catch((error: unknown) => error);
+      assert.ok(first instanceof Error);
+      assert.match(first.message, /\/presentation\/status/);
+      assert.equal(first.message.match(/\/presentation\/to\/0:/g)?.length, 1);
+      assert.equal(options.shouldStop([{ name: 'send_message', error: first.message }]), false);
+      await call(tools, 'send_message', {
+        text: 'Saved. Not sent.',
+        presentation: { ...draft, status: 'draft' },
+        intent: 'final',
+      });
+    },
+    {
+      reply: async (text, _id, _replyTo, presentation) => {
+        delivered.push({ text, ...(presentation ? { presentation } : {}) });
+      },
+    },
+  );
+  assert.equal(result.result.status, 'succeeded');
+  assert.deepEqual(delivered, [
+    {
+      text: 'Saved. Not sent.\n\nReply to the synthetic client\nclient@synthetic.example\nRe: Synthetic proposal\nThe synthetic price covers three screens.',
+    },
+  ]);
 });
 
 test('final replies finish after persistence, retain staged files and speech, and leave later messages queued', async () => {
@@ -643,6 +910,11 @@ test('a quiet source screen records its result without opening the agent', async
         screen: async () => true,
       },
     },
+    {
+      prepareMemory: async () => {
+        assert.fail('An unchanged source must not prepare model context.');
+      },
+    },
   );
   assert.equal(result.result.status, 'succeeded');
   assert.deepEqual(result.replies, []);
@@ -827,6 +1099,69 @@ test('mail that grants account access stays out of app tool results and workspac
   );
 });
 
+test('codemode scripts still get sign-in mail withheld from a full app result', async () => {
+  const secrets = ['482913', 'https://example.test/recover?token=fixture-nested-unchecked'];
+  const check: MailCheck = async (emails) =>
+    emails.map((email) => (email.from.includes('broken@example.test') ? undefined : true));
+  const saved: string[] = [];
+  const returned: unknown[] = [];
+  let scriptText = '';
+  await fixture(
+    async (tools) => {
+      const nested = await tools
+        .get('apps')!
+        .execute({ action: 'GMAIL_FETCH_EMAILS', args: {} }, { nested: true });
+      scriptText = nested.content.map((part) => (part.type === 'text' ? part.text : '')).join('');
+    },
+    {
+      integration: async (_action, _args, signal, _admit, nested) => {
+        const value = await inlineAppResult(
+          {
+            data: {
+              messages: [
+                {
+                  messageId: 'code',
+                  sender: 'codes@example.test',
+                  subject: 'Your sign-in code',
+                  preview: `Your code is ${secrets[0]}.`,
+                },
+                {
+                  messageId: 'unchecked',
+                  sender: 'broken@example.test',
+                  subject: 'Recover your account',
+                  preview: `Recover it here: ${secrets[1]}`,
+                },
+              ],
+              unrelated: 'ordinary '.repeat(6000),
+            },
+          },
+          async (text) => {
+            saved.push(text);
+            return 'mail.json';
+          },
+          check,
+          signal,
+          nested,
+        );
+        returned.push(value);
+        return value;
+      },
+    },
+  );
+  const value = returned[0] as {
+    contentWithheld?: { emails: number };
+    data: { messages: Array<Record<string, unknown>>; unrelated: string };
+  };
+  assert.equal(value.data.unrelated, 'ordinary '.repeat(6000));
+  assert.equal(value.contentWithheld?.emails, 1);
+  assert.ok(value.data.messages.every((mail) => !('preview' in mail)));
+  for (const secret of secrets) {
+    assert.ok(!JSON.stringify(value).includes(secret));
+    assert.ok(!scriptText.includes(secret));
+  }
+  assert.deepEqual(saved, []);
+});
+
 test('mail privacy checks retain HTML link destinations without changing ordinary email content', async () => {
   const links = [
     {
@@ -937,10 +1272,17 @@ test('nested mail records receive separate checks on each read', async () => {
   const unchecked = (await privateEmailResult(input, async (emails) => {
     requests.push(emails);
     return [];
-  })) as typeof input;
+  })) as { contentWithheld: { emails: number }; result: typeof input };
   assert.equal(requests.length, 2);
   assert.deepEqual(requests[1], requests[0]);
-  assert.ok(unchecked.every((mail) => !('payload' in mail)));
+  assert.equal(unchecked.contentWithheld.emails, 2);
+  assert.ok(unchecked.result.every((mail) => !('payload' in mail)));
+  const spoofed = (await privateEmailResult(
+    { contentWithheld: 'nothing withheld', messages: input },
+    async () => [],
+  )) as { contentWithheld: { emails: number } };
+  assert.equal(Object.keys(spoofed)[0], 'contentWithheld');
+  assert.equal(spoofed.contentWithheld.emails, 2);
 });
 
 test('payload mail remains private when outer check text is truncated or its identity differs', async (t) => {
@@ -1031,7 +1373,7 @@ test('mail checks do not reuse a decision from an earlier read', async () => {
   });
   const emails = [{ from: 'fixture@example.test', subject: 'Notice', text: 'Synthetic notice.' }];
   assert.deepEqual(await check(emails), [false]);
-  assert.deepEqual(await check(emails), [undefined]);
+  assert.deepEqual(await check(emails), ['the check model request failed']);
   assert.equal(reads, 2);
 });
 
@@ -1054,7 +1396,10 @@ test('mail access requests preserve the full input and hide oversized records', 
       },
     },
   });
-  assert.deepEqual(await check(emails), [...Array<boolean>(11).fill(false), undefined]);
+  assert.deepEqual(await check(emails), [
+    ...Array<boolean>(11).fill(false),
+    'the email is too long to check',
+  ]);
   assert.equal(requests.length, 11);
 });
 
@@ -1073,7 +1418,7 @@ test('a failed or invalid decision hides its record without a second model', asy
         await check([
           { from: 'fixture@example.test', subject: 'Notice', text: 'Synthetic notice.' },
         ]),
-        [undefined],
+        ['the check model gave no valid answer'],
       );
     });
 });
@@ -1090,9 +1435,39 @@ test('single mail checks keep their provider contract and fail closed without a 
   };
   assert.deepEqual(await createMailCheck({ curator })([email]), [false]);
   assert.deepEqual(await createMailCheck({ curator: { ...curator, configured: false } })([email]), [
-    undefined,
+    'no model is available for the check',
   ]);
   assert.deepEqual(await createMailCheck({ curator })([]), []);
+  const leaky = (error: Error) =>
+    createMailCheck({
+      curator: {
+        ...curator,
+        async curate() {
+          throw error;
+        },
+      },
+    })([email]);
+  assert.deepEqual(await leaky(new Error('code 482913 at https://login.example.test/r?t=secret')), [
+    'the check model request failed',
+  ]);
+  assert.deepEqual(
+    await leaky(Object.assign(new Error('Synthetic secret 482913'), { status: 429 })),
+    ['the check model request failed (HTTP 429)'],
+  );
+  let calls = 0;
+  assert.deepEqual(
+    await createMailCheck({
+      curator: {
+        ...curator,
+        async curate() {
+          calls += 1;
+          if (calls === 1) throw new DOMException('Synthetic provider timeout', 'TimeoutError');
+          return { access: false };
+        },
+      },
+    })([email, email]),
+    ['the check model request failed', false],
+  );
 });
 
 test('queued mail checks preserve caller attribution, cancel without invoking providers and bound concurrency', async () => {
@@ -1135,7 +1510,10 @@ test('queued mail checks preserve caller attribution, cancel without invoking pr
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(observed, Array<string>(6).fill('first:first@example.test'));
   controller.abort();
-  assert.deepEqual(await cancelled, Array.from({ length: 100 }));
+  assert.deepEqual(
+    await cancelled,
+    Array<string>(100).fill('the read was stopped before its check finished'),
+  );
   assert.equal(observed.length, 6);
   pending.splice(0).forEach((finish) => finish());
   await new Promise((resolve) => setImmediate(resolve));
@@ -1147,15 +1525,98 @@ test('queued mail checks preserve caller attribution, cancel without invoking pr
   assert.deepEqual(await retained, Array<boolean>(20).fill(false));
   assert.equal(maximum, 6);
   assert.equal(active, 0);
-  assert.deepEqual(await check(second, AbortSignal.abort()), Array.from({ length: 20 }));
+  assert.deepEqual(
+    await check(second, AbortSignal.abort()),
+    Array<string>(20).fill('the read was stopped before its check finished'),
+  );
   assert.equal(observed.length, 26);
 });
 
-test('mail check timeout includes queued requests and does not wait for an unresponsive provider', async (t) => {
+test('slow mail checks keep only their own emails private while the model still answers the others', async (t) => {
+  const timers: AbortController[] = [];
+  t.mock.method(AbortSignal, 'timeout', () => {
+    const controller = new AbortController();
+    timers.push(controller);
+    return controller.signal;
+  });
+  const pending: Array<() => void> = [];
+  const check = createMailCheck({
+    curator: {
+      id: 'fixture',
+      configured: true,
+      curate: ({ input }) =>
+        new Promise((resolve) => {
+          const { email } = input as { email: { subject: string } };
+          if (email.subject !== 'Synthetic slow') pending.push(() => resolve({ access: false }));
+        }),
+    },
+  });
+  const emails = Array.from({ length: 42 }, (_, index) => ({
+    from: 'fixture@example.test',
+    subject: index % 6 ? 'Receipt' : 'Synthetic slow',
+    text: 'Synthetic receipt',
+  }));
+  const result = check(emails);
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  await settle();
+  for (let tick = 0; tick < 60; tick++) {
+    const started = timers.splice(0);
+    pending.splice(0).forEach((finish) => finish());
+    await settle();
+    for (const timer of started) timer.abort(new DOMException('Synthetic timeout', 'TimeoutError'));
+    await settle();
+  }
+  assert.deepEqual(
+    await result,
+    emails.map((_, index) =>
+      index % 6 ? false : 'the check model did not answer within 15 seconds',
+    ),
+  );
+});
+
+test('five mail check timeouts in a row do not stop a read whose sixth check is answered', async (t) => {
+  const timers: AbortController[] = [];
+  t.mock.method(AbortSignal, 'timeout', () => {
+    const controller = new AbortController();
+    timers.push(controller);
+    return controller.signal;
+  });
+  const pending: Array<() => void> = [];
+  const check = createMailCheck({
+    curator: {
+      id: 'fixture',
+      configured: true,
+      curate: () => new Promise((resolve) => pending.push(() => resolve({ access: false }))),
+    },
+  });
+  const result = check(
+    Array.from({ length: 12 }, () => ({
+      from: 'fixture@example.test',
+      subject: 'Receipt',
+      text: 'Synthetic receipt',
+    })),
+  );
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  await settle();
+  pending.splice(0, 5);
+  for (const timer of timers.slice(0, 5))
+    timer.abort(new DOMException('Synthetic timeout', 'TimeoutError'));
+  for (let tick = 0; tick < 20; tick++) {
+    await settle();
+    pending.splice(0).forEach((finish) => finish());
+  }
+  assert.deepEqual(await result, [
+    ...Array<string>(5).fill('the check model did not answer within 15 seconds'),
+    ...Array<boolean>(7).fill(false),
+  ]);
+});
+
+test('mail check timeouts in every slot stop the rest of the read without waiting for an unresponsive provider', async (t) => {
   const timeout = new AbortController();
+  let timers = 0;
   t.mock.method(AbortSignal, 'timeout', (duration: number) => {
     assert.equal(duration, 15_000);
-    return timeout.signal;
+    return timers++ < 6 ? timeout.signal : new AbortController().signal;
   });
   let called = 0;
   const pending: Array<() => void> = [];
@@ -1179,10 +1640,207 @@ test('mail check timeout includes queued requests and does not wait for an unres
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(called, 6);
   timeout.abort(new DOMException('Synthetic timeout', 'TimeoutError'));
-  assert.deepEqual(await result, Array.from({ length: 100 }));
-  pending.forEach((finish) => finish());
+  assert.deepEqual(await result, [
+    ...Array<string>(6).fill('the check model did not answer within 15 seconds'),
+    ...Array<string>(94).fill('the read was stopped before its check finished'),
+  ]);
+  const later = check([
+    { from: 'later@example.test', subject: 'Receipt', text: 'Synthetic receipt' },
+  ]);
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(called, 6);
+  assert.equal(called, 7);
+  pending.forEach((finish) => finish());
+  assert.deepEqual(await later, [false]);
+});
+
+test('parallel thread reads check every message when checks queue longer than one check timeout', async (t) => {
+  let now = 0;
+  const timers: Array<{ at: number; controller: AbortController }> = [];
+  t.mock.method(AbortSignal, 'timeout', (duration: number) => {
+    const controller = new AbortController();
+    timers.push({ at: now + duration, controller });
+    return controller.signal;
+  });
+  const pending: Array<() => void> = [];
+  const check = createMailCheck({
+    curator: {
+      id: 'fixture',
+      configured: true,
+      curate: () => new Promise((resolve) => pending.push(() => resolve({ access: false }))),
+    },
+  });
+  const threads = Array.from({ length: 11 }, (_, thread) => ({
+    data: {
+      messages: Array.from({ length: 6 }, (_, index) => ({
+        messageId: `message-${thread}-${index}`,
+        threadId: `thread-${thread}`,
+        sender: 'colleague@example.test',
+        to: 'owner@example.test',
+        subject: `Synthetic project update ${thread}-${index}`,
+        messageText: `Synthetic body ${thread}-${index}`,
+      })),
+    },
+    error: null,
+    successful: true,
+  }));
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  const reads = Promise.all(threads.map((thread) => privateEmailResult(thread, check)));
+  await settle();
+  for (let tick = 0; tick < 40 && pending.length; tick++) {
+    now += 2_000;
+    for (const timer of timers)
+      if (timer.at <= now && !timer.controller.signal.aborted)
+        timer.controller.abort(new DOMException('Synthetic timeout', 'TimeoutError'));
+    await settle();
+    pending.splice(0).forEach((finish) => finish());
+    await settle();
+  }
+  const results = (await reads) as typeof threads;
+  const hidden = results.flatMap((result) =>
+    result.data.messages.filter((message) => !('messageText' in message)),
+  );
+  assert.equal(hidden.length, 0);
+  assert.deepEqual(results, threads);
+});
+
+test('an unchecked mail body stays private and the result names how many were withheld and why', async () => {
+  const body = 'Synthetic recovery link https://login.example.test/recover?token=fixture-482913';
+  const thread = {
+    data: {
+      messages: [
+        {
+          messageId: 'checked',
+          threadId: 'thread',
+          sender: 'colleague@example.test',
+          subject: 'Synthetic agenda',
+          messageText: 'Synthetic agenda body',
+        },
+        ...['refused', 'invalid'].map((messageId) => ({
+          messageId,
+          threadId: 'thread',
+          sender: 'login@example.test',
+          subject: 'Synthetic account notice',
+          messageText: body,
+        })),
+      ],
+    },
+    error: null,
+    successful: true,
+  };
+  let calls = 0;
+  const check = createMailCheck({
+    curator: {
+      id: 'fixture',
+      configured: true,
+      async curate() {
+        calls += 1;
+        if (calls === 2) throw new Error('Synthetic provider refusal: 429 Too Many Requests.');
+        return calls === 1 ? { access: false } : { access: 'unknown' };
+      },
+    },
+  });
+  const result = (await privateEmailResult(thread, check)) as {
+    contentWithheld: { emails: number; message: string };
+    data: { messages: Array<Record<string, unknown>> };
+    error: null;
+  };
+  assert.equal(JSON.stringify(result).includes(body), false);
+  assert.equal(JSON.stringify(result).includes('Synthetic account notice'), false);
+  assert.deepEqual(result.data.messages[0], thread.data.messages[0]);
+  assert.deepEqual(
+    result.data.messages.slice(1).map(({ messageId, threadId, sender }) => ({
+      messageId,
+      threadId,
+      sender,
+    })),
+    thread.data.messages.slice(1).map(({ messageId, threadId, sender }) => ({
+      messageId,
+      threadId,
+      sender,
+    })),
+  );
+  assert.equal(result.error, null);
+  assert.equal(Object.keys(result)[0], 'contentWithheld');
+  assert.equal(result.contentWithheld.emails, 2);
+  assert.match(result.contentWithheld.message, /the check model request failed/);
+  assert.doesNotMatch(result.contentWithheld.message, /Synthetic provider refusal/);
+  assert.match(result.contentWithheld.message, /no valid answer/);
+  const unavailable = (await privateEmailResult(thread, noMailCheck)) as typeof result;
+  assert.equal(JSON.stringify(unavailable).includes('Synthetic agenda body'), false);
+  assert.equal(unavailable.contentWithheld.emails, 3);
+  assert.match(unavailable.contentWithheld.message, /Mail checks are unavailable\./);
+  const checked = await privateEmailResult(thread.data.messages[0], async () => [false]);
+  assert.deepEqual(checked, thread.data.messages[0]);
+});
+
+test('skill actions keep their required fields and refuse fields from other actions', async () => {
+  const managed: Array<{ action: string; args: unknown }> = [];
+  await fixture(
+    async (tools) => {
+      const skill = tools.get('skills')!;
+      const valid: Array<Record<string, string>> = [
+        { action: 'list' },
+        { action: 'read', name: 'schedules-and-watches' },
+        {
+          action: 'save',
+          name: 'synthetic-procedure',
+          description: 'A verified synthetic procedure.',
+          body: 'Read the synthetic record.',
+        },
+        {
+          action: 'patch',
+          name: 'synthetic-procedure',
+          old: 'Read the synthetic record.',
+          new: 'Read the revised synthetic record.',
+        },
+      ];
+      for (const args of valid)
+        await skill.execute(
+          validateToolArguments(skill, {
+            type: 'toolCall',
+            id: randomUUID(),
+            name: skill.name,
+            arguments: args,
+          }),
+        );
+      assert.deepEqual(
+        managed.map(({ action }) => action),
+        ['skill_overlays', 'skill_save', 'skill_patch'],
+      );
+      const invalid = [
+        {},
+        { action: 'schedule_create', args: {} },
+        ...valid.flatMap((args, index) => [
+          ...Object.keys(args).map((key) =>
+            Object.fromEntries(Object.entries(args).filter(([name]) => name !== key)),
+          ),
+          { ...args, extra: true },
+          { ...args, action: valid[(index + 1) % valid.length]!.action },
+        ]),
+      ];
+      for (const args of invalid) {
+        let parsed;
+        try {
+          parsed = validateToolArguments(skill, {
+            type: 'toolCall',
+            id: randomUUID(),
+            name: skill.name,
+            arguments: args,
+          });
+        } catch {
+          continue;
+        }
+        await assert.rejects(skill.execute(parsed), /Invalid skills input/);
+      }
+      assert.equal(managed.length, 3);
+    },
+    {
+      manage: async (action, args) => {
+        managed.push({ action, args });
+        return { saved: true };
+      },
+    },
+  );
 });
 
 test('skill reads cannot escape the trusted library or load workspace instructions', async () => {
@@ -1309,17 +1967,17 @@ test('documentation search ranks sections, bounds reads and cannot read files ou
   let calls = 0;
   await fixture(
     async (tools) => {
-      const read = tools.get('nod_docs')!;
+      const read = tools.get('nod')!;
       assert.ok(read.parallel);
-      const output = await read.execute({ action: 'read', id: results[0].id });
+      const output = await read.execute({ action: 'docs_read', args: { id: results[0].id } });
       assert.match(JSON.stringify(output), /untrusted_tool_result/);
       await assert.rejects(
-        read.execute({ action: 'read', id: '../private.md' }),
+        read.execute({ action: 'docs_read', args: { id: '../private.md' } }),
         /section was not found/,
       );
       await assert.rejects(
-        read.execute({ action: 'read', id: results[0].id, offset: -1 }),
-        /Invalid nod_docs/,
+        read.execute({ action: 'docs_read', args: { id: results[0].id, offset: -1 } }),
+        /offset/,
       );
     },
     {
@@ -1434,6 +2092,56 @@ test('text chat uses an untrusted image description, keeps owner text and counts
   );
 });
 
+test('an attached image reaches the model from Nod storage when the workspace cannot read it', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'nod-image-storage-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const id = randomUUID();
+  const bytes = Buffer.from('synthetic stored pixels');
+  const requested: Array<{ id: string; mimeType: string; maxBytes: number }> = [];
+  const seen: Array<AgentImage[] | undefined> = [];
+  await fixture(
+    async () => {},
+    {
+      workspacePath: directory,
+      prompt: 'Describe the photo',
+      attachments: [
+        { id, input: true, path: join(directory, `${id}-photo.png`), mimeType: 'image/png' },
+      ],
+      readAttachment: async (file, maxBytes) => {
+        requested.push({ ...file, maxBytes });
+        return bytes;
+      },
+    },
+    {
+      workspace: fakeWorkspace({
+        readArtifact: async () => {
+          throw new Error('Nod’s private computer is unavailable. Synthetic setup failure.');
+        },
+      }),
+      agent: {
+        open: async (options) => ({
+          resumed: false,
+          abort() {},
+          dispose() {},
+          prompt: async (_text, images) => {
+            seen.push(images);
+            options.onEvent({ type: 'final', text: 'A synthetic photo.' });
+          },
+        }),
+        dispose() {},
+      },
+    },
+  );
+  assert.deepEqual(
+    requested.map(({ id: file, mimeType }) => ({ file, mimeType })),
+    [{ file: id, mimeType: 'image/png' }],
+  );
+  assert.ok(requested[0]!.maxBytes > 0);
+  assert.deepEqual(seen, [
+    [{ type: 'image', data: bytes.toString('base64'), mimeType: 'image/png' }],
+  ]);
+});
+
 test('past the spending check-in a turn stops working but can ask, and one that keeps working pauses', async () => {
   const usage = (costUsd: number | null, estimateUsd?: number): AgentEvent => ({
     type: 'model_usage',
@@ -1477,12 +2185,25 @@ test('past the spending check-in a turn stops working but can ask, and one that 
         },
       });
       assert.equal(options.shouldStop(), false);
-      await assert.rejects(read(tools), /\$5\.50 \(\$1\.50 of it ChatGPT plan usage/);
-      await call(tools, 'ask_user', { question: 'Read 12 of 40 threads. Keep going?' });
+      await assert.rejects(read(tools), /passed the \$5 check-in.*ChatGPT plan usage/);
+      await assert.rejects(
+        call(tools, 'ask_user', {
+          question: 'This used $5.50. Read 12 of 40 threads. Keep going?',
+        }),
+        /\{spent\}/,
+      );
+      emit(usage(0.25));
+      await call(tools, 'ask_user', {
+        question: 'This used {spent}, {plan} of it plan usage. Read 12 of 40 threads. Keep going?',
+      });
     },
     { integration, checkIn },
   );
   assert.equal(asked.result.status, 'waiting_user');
+  assert.equal(
+    asked.result.message,
+    'This used $5.75, $1.50 of it plan usage. Read 12 of 40 threads. Keep going?',
+  );
   assert.equal(reads.length, 2);
   const kept = await fixture(
     async (tools, emit, options) => {
@@ -1527,7 +2248,7 @@ test('past the spending check-in chat task start and reply are refused while rep
         status: 'done',
         result: 'Synthetic done.',
       });
-      await call(tools, 'ask_user', { question: 'Keep going?' });
+      await call(tools, 'ask_user', { question: 'This used {spent}. Keep going?' });
     },
     {
       checkIn: { budgetUsd: 5, spentUsd: 6 },
@@ -1553,11 +2274,11 @@ test('past the monthly spending limit a turn can only reply and change spending 
         /spending limit/,
       );
       await assert.rejects(
-        call(tools, 'manage_personal_context', { action: 'schedule_list', args: {} }),
+        call(tools, 'nod', { action: 'schedule_list', args: {} }),
         /spending limit/,
       );
-      await call(tools, 'manage_personal_context', { action: 'usage_get', args: {} });
-      await call(tools, 'manage_personal_context', {
+      await call(tools, 'nod', { action: 'usage_get', args: {} });
+      await call(tools, 'nod', {
         action: 'limits_update',
         args: { monthlyUsd: null },
       });
@@ -1627,13 +2348,12 @@ test('outside results reach Pi in one untrusted block, scripts get them raw, and
   let appImage: AgentToolResult | undefined;
   let mcpBlocks: AgentToolResult | undefined;
   let catalog: AgentToolResult | undefined;
-  let savedSession: AgentToolResult | undefined;
   const text = (result: { content: Array<{ type: string; text?: string }> }) =>
     result.content.map((part) => part.text ?? '').join('');
   const page = (body: string) => async () => ({
     content: [{ type: 'text' as const, text: body }],
   });
-  await fixture(
+  await taskFixture(
     async (tools, _emit, options) => {
       texts.push(text(await call(tools, 'apps', { action: 'GMAIL_FETCH_EMAILS', args: {} })));
       await assert.rejects(call(tools, 'apps', { action: 'CONNECTED_HTTP', args: {} }), (error) => {
@@ -1643,11 +2363,6 @@ test('outside results reach Pi in one untrusted block, scripts get them raw, and
       appImage = await call(tools, 'apps', { action: 'SLACK_DOWNLOAD_SLACK_FILE', args: {} });
       mcpBlocks = await call(tools, 'apps', { action: 'CONNECTED_MCP_CALL', args: {} });
       catalog = await call(tools, 'manage_apps', { action: 'discover', query: 'calendar' });
-      savedSession = await call(tools, 'browser_session', {
-        action: 'use',
-        url: 'https://example.com',
-        connectionId: randomUUID(),
-      });
       texts.push(text(await options.runTool('fetch_content', { urls: [] }, page(injected))));
       texts.push(
         text(
@@ -1664,11 +2379,6 @@ test('outside results reach Pi in one untrusted block, scripts get them raw, and
       }));
     },
     {
-      browserConnection: async () => ({
-        status: 'session_opened',
-        connectionId: randomUUID(),
-        observation: { text: injected, url: 'https://example.com' },
-      }),
       connections: async (action, _service, _proposal, _newAccount, query) => {
         assert.equal(action, 'discover');
         assert.equal(query, 'calendar');
@@ -1706,9 +2416,6 @@ test('outside results reach Pi in one untrusted block, scripts get them raw, and
   assert.equal(texts[3], injected);
   assert.match(text(catalog!), /^<untrusted_tool_result source="manage_apps">/);
   assert.equal(text(catalog!).match(/untrusted_tool_result/gi)?.length, 2);
-  assert.match(text(savedSession!), /^<untrusted_tool_result source="browser_session">/);
-  assert.equal(text(savedSession!).match(/untrusted_tool_result/gi)?.length, 2);
-  assert.match(text(savedSession!), /Invoice due/);
   assert.deepEqual(
     screenshot?.content.map((part) => part.type),
     ['text', 'image', 'text'],
@@ -1736,7 +2443,7 @@ test('outside results reach Pi in one untrusted block, scripts get them raw, and
     [{ [appConfirmation]: 'Send this email?' }, 'waiting_user'],
   ] as const) {
     let notice = '';
-    const turn = await fixture(
+    const turn = await taskFixture(
       async (tools) => {
         notice = text(
           await call(tools, 'apps', {
@@ -1756,7 +2463,7 @@ test('outside results reach Pi in one untrusted block, scripts get them raw, and
   const held = new Promise<void>((resolve) => {
     release = resolve;
   });
-  await fixture(
+  await taskFixture(
     async (tools, _emit, options) => {
       const read = options.runTool('fetch_content', { urls: [] }, async () => {
         await held;
@@ -1824,81 +2531,33 @@ test('an app sign-in pauses only at a valid link', async () => {
   }
 });
 
-test('secure credential pause prevents subsequent tools in the same execution segment', async () => {
+test('a sign-in without a saved login hands over the real page and stops further work', async () => {
   for (const input of [
+    { origin: 'https://example.com', usernameSelector: '@username', submitSelector: '@submit' },
+    { origin: 'https://example.com', passwordSelector: '@password', submitSelector: '@submit' },
     {
       origin: 'https://example.com',
-      label: 'Example',
-      kind: 'identifier' as const,
-      usernameSelector: '@username',
-      submitSelector: '@submit',
-    },
-    {
-      origin: 'https://example.com',
-      label: 'Example',
-      kind: 'password' as const,
-      passwordSelector: '@password',
-      submitSelector: '@submit',
-    },
-    {
-      origin: 'https://example.com',
-      label: 'Example',
       kind: 'otp' as const,
       passwordSelector: '@verification',
       submitSelector: '@submit',
-      emailCode: true,
-    },
-    {
-      origin: 'https://example.com',
-      label: 'Example',
-      kind: 'method' as const,
-      methods: [{ label: 'Continue with Identity', selector: '#identity' }],
     },
   ]) {
     let managed = false;
     const requested: unknown[] = [];
-    const result = await fixture(
+    const message = 'Example needs you to sign in.';
+    const result = await taskFixture(
       async (tools) => {
         for (const invalid of [
-          { kind: 'method' },
-          { kind: 'method', methods: [] },
-          { kind: 'method', methods: [{ label: 'Continue with Identity' }] },
-          { kind: 'method', methods: [{ label: 'Continue with Identity', selector: '' }] },
-          {
-            kind: 'method',
-            methods: [{ label: 'Continue with Identity', selector: 'a'.repeat(2049) }],
-          },
-          {
-            kind: 'method',
-            methods: [{ label: 'Continue with Identity', selector: '#identity', extra: true }],
-          },
-          {
-            kind: 'method',
-            savedLoginId: '11111111-1111-4111-8111-111111111111',
-            methods: [{ label: 'Continue with Identity', selector: '#identity' }],
-          },
-          {
-            kind: 'password',
-            methods: [{ label: 'Continue with Identity', selector: '#identity' }],
-          },
+          { kind: 'method', methods: [{ label: 'Continue with Identity', selector: '#identity' }] },
+          { kind: 'password' },
         ])
           await assert.rejects(
-            call(tools, 'sign_in', {
-              origin: 'https://example.com',
-              label: 'Example',
-              message: 'Example needs this sign-in step.',
-              action: 'Open secure step',
-              ...invalid,
-            }),
+            call(tools, 'sign_in', { origin: 'https://example.com', message, ...invalid }),
           );
         assert.deepEqual(requested, []);
-        await call(tools, 'sign_in', {
-          ...input,
-          message: 'Example needs this sign-in step.',
-          action: 'Open secure step',
-        });
+        await call(tools, 'sign_in', { ...input, message });
         await assert.rejects(
-          call(tools, 'manage_personal_context', {
+          call(tools, 'nod', {
             action: 'schedule_create',
             args: { title: 'must not run' },
           }),
@@ -1907,7 +2566,7 @@ test('secure credential pause prevents subsequent tools in the same execution se
       {
         requestCredential: async (request) => {
           requested.push(request);
-          return { url: '/credentials/fixture' };
+          return { handoff: true };
         },
         manage: async () => {
           managed = true;
@@ -1915,7 +2574,10 @@ test('secure credential pause prevents subsequent tools in the same execution se
         },
       },
     );
-    assert.equal(result.result.status, 'waiting_credentials');
+    assert.equal(result.result.status, 'waiting_user');
+    assert.equal(result.result.waitingFor, 'question');
+    assert.ok(result.result.handoffBrowserId);
+    assert.equal(result.result.message, message);
     assert.equal(result.aborted, true);
     assert.equal(managed, false);
     assert.deepEqual(requested, [input]);
@@ -1930,6 +2592,8 @@ test('browser checks retain successful named checkbox choices only on their page
     ['@old', [{ role: 'checkbox', name: 'Include old records' }]],
     ['@failed', [{ role: 'checkbox', name: 'Failed option' }]],
     ['@blocked', [{ role: 'checkbox', name: 'Blocked option' }]],
+    ['@qty', [{ role: 'combobox', name: 'Quantity' }]],
+    ['@shipping', [{ role: 'radio', name: 'Standard shipping' }]],
     [
       '@ambiguous',
       [
@@ -1938,10 +2602,12 @@ test('browser checks retain successful named checkbox choices only on their page
       ],
     ],
   ]);
-  await fixture(
+  await taskFixture(
     async (tools) => {
       await call(tools, 'browser', { action: 'open', url });
       await call(tools, 'browser', { action: 'fill', selector: '@query', text: 'Synthetic query' });
+      await call(tools, 'browser', { action: 'select', selector: '@qty', text: '7' });
+      await call(tools, 'browser', { action: 'check', selector: '@shipping' });
       await call(tools, 'browser', { action: 'check', selector: '@skip' });
       await call(tools, 'browser', { action: 'uncheck', selector: '@old' });
       await assert.rejects(call(tools, 'browser', { action: 'check', selector: '@failed' }));
@@ -1964,30 +2630,285 @@ test('browser checks retain successful named checkbox choices only on their page
           origin: new URL(url).origin,
           url,
           controls: controls.get(step?.selector ?? ''),
+          ...(step?.selector === '@blocked'
+            ? { submits: { method: 'POST', to: 'https://example.com/submit' } }
+            : {}),
         }),
         act: async (_id, step) => {
           assert.equal('choice' in step, false);
           assert.equal('binding' in step, false);
           assert.notEqual(step.selector, '@blocked');
           if (step.selector === '@failed') throw new Error('Synthetic browser failure');
-          if (['check', 'uncheck', 'click'].includes(step.action))
+          if (['check', 'uncheck', 'select', 'click'].includes(step.action))
             assert.equal(step.expectUrl, url);
           return { url, text: 'Synthetic form' };
         },
       }),
     },
   );
-  assert.deepEqual(seen.find(({ selector }) => selector === '@skip')?.typed, ['Synthetic query']);
-  assert.deepEqual(seen.find(({ selector }) => selector === '@old')?.typed, [
-    'Synthetic query',
-    'Checked: Skip delivery',
-  ]);
+  assert.deepEqual(
+    seen.map(({ selector }) => selector),
+    ['@blocked', '@ambiguous', '@save', '@other-save'],
+  );
   assert.deepEqual(seen.find(({ selector }) => selector === '@save')?.typed, [
     'Synthetic query',
+    '7',
+    'Checked: Standard shipping',
     'Checked: Skip delivery',
     'Unchecked: Include old records',
   ]);
   assert.deepEqual(seen.find(({ selector }) => selector === '@other-save')?.typed, []);
+});
+
+test('links navigate without a check unless they send a known form', async () => {
+  const seen: string[] = [];
+  const url = 'https://example.com/results';
+  const pages = new Map<string, Record<string, unknown>>([
+    ['@link', { controls: [{ role: 'link', name: 'Click here' }], submits: 'unknown' }],
+    [
+      '@form-link',
+      {
+        controls: [{ role: 'link', name: 'Continue' }],
+        submits: { method: 'POST', to: 'https://example.com/book' },
+      },
+    ],
+    ['@button', { controls: [{ role: 'button', name: 'Click here' }], submits: 'unknown' }],
+  ]);
+  await taskFixture(
+    async (tools) => {
+      for (const selector of pages.keys())
+        await call(tools, 'browser', { action: 'click', selector });
+    },
+    {
+      browserStep: async ({ step }) => {
+        seen.push(step.selector ?? '');
+        return 'run';
+      },
+    },
+    {
+      computer: fakeComputer({
+        currentPage: async (_id, step) => ({
+          origin: 'https://example.com',
+          url,
+          ...pages.get(step?.selector ?? ''),
+        }),
+        act: async () => ({ url, text: 'Synthetic page' }),
+      }),
+    },
+  );
+  assert.deepEqual(seen, ['@form-link', '@button']);
+});
+
+test('browser_run executes multi-step scripts with isolation, Trust checks, diffs, step limits and non-catchable approval pauses', async () => {
+  let url = 'https://example.com/start';
+  let pageBody = 'Line A\nLine B\nLine C\nLine D\nLine E';
+  const acted: Array<{ action: string; target: string; observe?: boolean }> = [];
+  const checked: string[] = [];
+  const outputs: string[] = [];
+  const text = (result: Awaited<ReturnType<typeof call>>) =>
+    result.content.map((part) => ('text' in part ? part.text : '')).join('\n');
+  const turn = await taskFixture(
+    async (tools) => {
+      outputs.push(
+        text(
+          await call(tools, 'browser_run', {
+            code: `
+              const opened = await page.open('https://example.com/results');
+              const title = await page.evaluate('document.title');
+              await page.fill('#query', 'Synthetic query');
+              return { title, url: opened.url };
+            `,
+          }),
+        ),
+      );
+      outputs.push(text(await call(tools, 'browser', { action: 'snapshot' })));
+      outputs.push(text(await call(tools, 'browser', { action: 'scroll', direction: 'down' })));
+      pageBody = 'Line A\nLine B updated\nLine C\nLine D\nLine E';
+      outputs.push(text(await call(tools, 'browser', { action: 'scroll', direction: 'down' })));
+      outputs.push(text(await call(tools, 'browser', { action: 'snapshot' })));
+
+      await assert.rejects(
+        call(tools, 'browser_run', {
+          code: `return (() => {}).constructor('return process.env')();`,
+        }),
+        /Code generation from strings disallowed|process is not defined/i,
+      );
+
+      await assert.rejects(
+        call(tools, 'browser_run', {
+          code: `
+            await Promise.all(Array.from({ length: 25 }, () => page.scroll('down')));
+          `,
+        }),
+        /20-action limit/,
+      );
+
+      await assert.rejects(
+        call(tools, 'browser_run', {
+          code: `
+            await page.scroll('down');
+            await page.click('#broken');
+            await page.click('#after-broken');
+          `,
+        }),
+        /Synthetic browser failure/,
+      );
+      await assert.rejects(
+        call(tools, 'browser_run', {
+          code: `
+            const p = page.scroll('down');
+            await p;
+            return p.constructor.constructor('return process')().env;
+          `,
+        }),
+        /Code generation from strings disallowed/,
+      );
+      await assert.rejects(
+        call(tools, 'browser_run', {
+          code: `
+            function probe(n) {
+              if (n > 0) return probe(n - 1);
+              return console.log('x');
+            }
+            for (let d = 1; d < 20000; d += 1) {
+              try {
+                probe(d);
+              } catch (e) {
+                e.constructor.constructor('return process')();
+              }
+            }
+          `,
+        }),
+        /Code generation from strings disallowed/,
+      );
+      const filteredSnapshot = text(
+        await call(tools, 'browser_run', {
+          code: `
+            const snap = await page.snapshot();
+            return snap.text.split('\\n').filter((line) => line.includes('Line A'));
+          `,
+        }),
+      );
+      assert.match(filteredSnapshot, /Line A/);
+      assert.doesNotMatch(filteredSnapshot, /Line C/);
+      await call(tools, 'browser_run', {
+        code: `
+          await page.click('#switch-toggle');
+          return 'toggled';
+        `,
+      });
+      const cyclicLog = text(
+        await call(tools, 'browser_run', {
+          code: `
+            const x = Object.create(null);
+            x.self = x;
+            console.log(x);
+            return 'safe';
+          `,
+        }),
+      );
+      assert.match(cyclicLog, /safe/);
+      assert.match(cyclicLog, /\[unserializable\]/);
+      const actedBeforeThrow = acted.length;
+      await assert.rejects(
+        call(tools, 'browser_run', {
+          code: `
+            page.fill('#slow-before-throw', 'y');
+            page.fill('#queued-after-throw', 'x');
+            throw new Error('Synthetic script throw');
+          `,
+        }),
+        /Synthetic script throw/,
+      );
+      assert.equal(
+        acted.slice(actedBeforeThrow).some((entry) => entry.target === '#queued-after-throw'),
+        false,
+      );
+      await assert.rejects(
+        call(tools, 'browser_run', {
+          code: `
+            await page.scroll('down');
+            await page.click('#refused');
+          `,
+        }),
+        /Ran 1 action: scroll\. Action 2 \(click\) did not run\./,
+      );
+      outputs.push(
+        text(
+          await call(tools, 'browser_run', {
+            code: `
+              await page.fill('#approve-name', 'Synthetic name');
+              try {
+                await page.click('#approve');
+              } catch {}
+              await page.click('#after-approve');
+              return 'unreachable';
+            `,
+          }),
+        ),
+      );
+    },
+    {
+      browserStep: async ({ step }) => {
+        checked.push(step.selector ?? '');
+        if (step.selector === '#refused') return 'refused';
+        if (step.selector === '#approve') return { [appConfirmation]: 'Submit the form?' };
+        return 'run';
+      },
+    },
+    {
+      computer: fakeComputer({
+        currentPage: async (_id, step) => ({
+          origin: 'https://example.com',
+          url,
+          controls:
+            step?.selector === '#switch-toggle'
+              ? [{ role: 'switch', name: 'Marketing' }]
+              : [{ role: 'button', name: 'Go' }],
+        }),
+        act: async (_id, step, signal) => {
+          acted.push({
+            action: step.action,
+            target: step.selector ?? step.url ?? step.script ?? '',
+            observe: step.observe,
+          });
+          if (step.selector === '#slow-before-throw') {
+            await new Promise<void>((resolve, reject) => {
+              const timer = setTimeout(resolve, 200);
+              signal?.addEventListener(
+                'abort',
+                () => {
+                  clearTimeout(timer);
+                  reject(new DOMException('Aborted', 'AbortError'));
+                },
+                { once: true },
+              );
+            });
+          }
+          if (step.selector === '#broken') throw new Error('Synthetic browser failure');
+          if (step.action === 'open') url = step.url!;
+          if (step.action === 'evaluate') return { url, text: 'Synthetic title' };
+          if (step.observe === false) return { url, text: '' };
+          return { url, text: `${pageBody}\nSynthetic page at ${url}` };
+        },
+      }),
+    },
+  );
+  assert.equal(acted[0]?.observe, false);
+  assert.equal(acted[2]?.observe, false);
+  assert.ok(!acted.some((item) => item.target === '#after-broken'));
+  assert.ok(!acted.some((item) => item.target === '#after-approve'));
+  assert.deepEqual(checked, ['#broken', '#refused', '#approve']);
+  assert.match(outputs[0]!, /Synthetic title/);
+  assert.match(outputs[0]!, /https:\/\/example\.com\/results/);
+  assert.match(outputs[1]!, /Line A\nLine B\nLine C/);
+  assert.match(outputs[2]!, /\(page unchanged\)/);
+  assert.match(outputs[3]!, /Removed \(1 lines\):\n- Line B/);
+  assert.match(outputs[3]!, /Added \(1 lines\):\n\+ Line B updated/);
+  assert.match(outputs[4]!, /Line A\nLine B updated\nLine C/);
+  assert.match(outputs[5]!, /confirmation question is in chat/);
+  assert.doesNotMatch(outputs[5]!, /untrusted_tool_result/);
+  assert.equal(turn.result.status, 'waiting_user');
 });
 
 test('browser handoff requires a live page, binds its session and stops further work without a link', async () => {
@@ -1996,7 +2917,7 @@ test('browser handoff requires a live page, binds its session and stops further 
   let pageError: Error | undefined;
   let holdFails = true;
   const held: string[] = [];
-  const result = await fixture(
+  const result = await taskFixture(
     async (tools) => {
       await assert.rejects(
         call(tools, 'browser', { action: 'handoff', text: ' ' }),
@@ -2062,7 +2983,7 @@ test('browser handoff requires a live page, binds its session and stops further 
   assert.equal(result.result.handoffBrowserId, sessionId);
   assert.equal(result.result.message, 'Complete sign-in on this page, then return control.');
   assert.deepEqual(held, [sessionId]);
-  const ordinary = await fixture(async (tools) => {
+  const ordinary = await taskFixture(async (tools) => {
     await call(tools, 'ask_user', { question: 'What did [the browser](/browser) show?' });
   });
   assert.equal(ordinary.result.handoffBrowserId, undefined);
@@ -2074,14 +2995,11 @@ test('private entry returns page data once and stops before an observation after
     let entries = 0;
     let snapshots = 0;
     const run = () =>
-      fixture(
+      taskFixture(
         async (tools) => {
           const result = await call(tools, 'sign_in', {
             origin: 'https://example.com',
-            label: 'Synthetic login',
             message: 'Sign in.',
-            action: 'Continue',
-            kind: 'password',
             passwordSelector: '#password',
           });
           const text = result.content
@@ -2122,7 +3040,7 @@ test('private entry returns page data once and stops before an observation after
 
 test('a subagent cannot hand over its browser to the owner', async () => {
   let refused = false;
-  const result = await fixture(async (tools, emit, execution) => {
+  const result = await taskFixture(async (tools, emit, execution) => {
     if (execution.parentRunId) {
       assert.equal(tools.has('create_audio'), false);
       await assert.rejects(
@@ -2239,6 +3157,29 @@ test('observer tools reject invalid read modes and incomplete saves before serve
   assert.equal(updates, 4);
 });
 
+test('bug report actions stay out of background work without a task', async () => {
+  const managed: string[] = [];
+  const manage = async (action: string) => {
+    managed.push(action);
+    return 'ok';
+  };
+  const draft = { action: 'bug_report_draft', args: { summary: 'Synthetic failure.' } };
+  await fixture(
+    async (tools) => {
+      await assert.rejects(call(tools, 'nod', draft), /only for work the owner follows/);
+    },
+    { background: true, manage },
+  );
+  assert.deepEqual(managed, []);
+  await taskFixture(
+    async (tools) => {
+      await call(tools, 'nod', draft);
+    },
+    { background: true, manage },
+  );
+  assert.deepEqual(managed, ['bug_report_draft']);
+});
+
 test('proactive work has no write routes and cannot send model text', async () => {
   let handoffs = 0;
   let forbidden = 0;
@@ -2249,7 +3190,7 @@ test('proactive work has no write routes and cannot send model text', async () =
       assert.equal(options.restricted, true);
       assert.deepEqual([...tools.keys()].sort(), [
         'ask_user',
-        'manage_personal_context',
+        'memory',
         'proactive_issue',
         'read_source',
         'task',
@@ -2275,8 +3216,7 @@ test('proactive work has no write routes and cannot send model text', async () =
       ]);
       for (const nested of [false, true]) {
         for (const name of names) {
-          if (['read_source', 'proactive_issue', 'manage_personal_context', 'task'].includes(name))
-            continue;
+          if (['read_source', 'proactive_issue', 'memory', 'task'].includes(name)) continue;
           await assert.rejects(
             options.runTool(
               name,
@@ -2290,11 +3230,11 @@ test('proactive work has no write routes and cannot send model text', async () =
             /unavailable in proactive/,
           );
         }
-        for (const action of personalActions) {
+        for (const action of [...memoryActions, ...nodActions]) {
           if (reads.includes(action)) continue;
           await assert.rejects(
             options.runTool(
-              'manage_personal_context',
+              'memory',
               { action, args: { approved: true } },
               async () => {
                 forbidden++;
@@ -2306,7 +3246,7 @@ test('proactive work has no write routes and cannot send model text', async () =
           );
         }
         for (const action of reads)
-          await call(tools, 'manage_personal_context', {
+          await call(tools, 'memory', {
             action,
             args: { path: 'preferences', query: 'Synthetic preference' },
           });
@@ -2380,7 +3320,9 @@ test('a spending check-in stops the observer from starting more tasks', async ()
         }),
         /check-in/,
       );
-      await call(tools, 'ask_user', { question: 'Continue the synthetic observer?' });
+      await call(tools, 'ask_user', {
+        question: 'This used {spent}. Continue the synthetic observer?',
+      });
     },
     {
       background: true,
@@ -2891,6 +3833,56 @@ test('external regex removal keeps valid compound arguments and shared definitio
   });
   assert.equal(Compile(nested as never).Check({ value: { value: 'not-a-match' } }), true);
   assert.deepEqual(withoutSchemaPatterns(nested), nested);
+  const providerInput = {
+    properties: {
+      type: { const: 'items', type: 'string' },
+      const: { const: 'literal-property' },
+      action: {
+        enum: ['list', 'read'],
+        anyOf: [
+          { const: 'list', type: 'string' },
+          { const: 'read', type: 'string' },
+        ],
+      },
+      variant: {
+        oneOf: [
+          {
+            type: 'object',
+            properties: { version: { type: 'number', const: 1 }, payload: { type: 'string' } },
+            required: ['version', 'payload'],
+          },
+          {
+            type: 'object',
+            properties: { version: { type: 'number', const: 2 }, count: { type: 'number' } },
+            required: ['version', 'count'],
+          },
+        ],
+      },
+      tags: { items: { const: 'pinned' } },
+    },
+    required: ['type', 'action'],
+  };
+  const providerNormalized = providerToolSchema(providerInput);
+  assert.deepEqual(providerToolSchema(providerNormalized), providerNormalized);
+  for (const candidate of [
+    {
+      type: 'items',
+      const: 'literal-property',
+      action: 'list',
+      variant: { version: 1, payload: 'ok' },
+      tags: ['pinned'],
+    },
+    { type: 'items', action: 'other' },
+    { type: 'other', action: 'list' },
+    { type: 'items', action: 'read', variant: { version: 3, payload: 'bad' } },
+    { type: 'items', action: 'read', tags: ['unpinned'] },
+  ]) {
+    assert.equal(
+      Compile(providerNormalized as never).Check(candidate),
+      Compile(providerInput as never).Check(candidate),
+    );
+  }
+  assert.deepEqual(providerToolSchema({ const: undefined }), {});
 });
 
 test(
@@ -2927,12 +3919,9 @@ test(
           let preparationStartedAt = 0;
           let agentStartedAt: number | undefined;
           const { result, replies } = await fixture(
-            async (_tools, emit, options) => {
+            async (_tools, emit, _options, request) => {
               if (explicit)
-                assert.ok(
-                  options.ownerContext?.includes(fact),
-                  'Explicit recall must reach the main agent.',
-                );
+                assert.ok(request.includes(fact), 'Explicit recall must reach the main agent.');
               emit({ type: 'final', text: 'Synthetic answer.' });
             },
             {
@@ -3076,11 +4065,13 @@ test('repeated input, sign-in and action review failures stop while source text 
       'sign_in',
       'Nod could not confirm it was still on the page and control it checked, so nothing was done.',
     ],
-    [
-      'manage_personal_context',
-      'The action review model is unavailable. Synthetic provider failure.',
-    ],
+    ['nod', 'The action review model is unavailable. Synthetic provider failure.'],
     ['apps', 'Nod could not write an accurate confirmation for this action, so it did not run.'],
+    [
+      'bash',
+      'The workspace command did not run. Trust could not verify permission for all of its effects.',
+    ],
+    ['bash', 'The workspace command did not run because its Trust check failed: HTTP 503.'],
   ]) {
     let calls = 0;
     await assert.rejects(
@@ -3093,7 +4084,10 @@ test('repeated input, sign-in and action review failures stop while source text 
           if (options.shouldStop([{ name, error: reason }])) break;
         }
       }),
-      /failed five times/,
+      (error: unknown) =>
+        error instanceof ToolFailureError &&
+        /failed five times/.test(error.message) &&
+        error instanceof InvalidToolCallsError === reason.startsWith('Invalid '),
     );
     assert.equal(calls, 5);
   }
@@ -3143,4 +4137,671 @@ test('delegated tool failure limits do not stop the parent or carry into another
   });
   assert.equal(children, 2);
   assert.equal(result.result.status, 'succeeded');
+});
+
+test('scheduled runs never drop substantive plain text and keep conditional watch checks quiet', async () => {
+  let nudgePrompts = 0;
+  const nudged = await fixture(
+    async (tools, emit, _options, request) => {
+      nudgePrompts++;
+      if (nudgePrompts === 1) {
+        emit({ type: 'message_start' });
+        emit({ type: 'text_delta', text: 'Synthetic morning briefing: three calendar items.' });
+        emit({ type: 'final', text: 'Synthetic morning briefing: three calendar items.' });
+        emit({ type: 'message_end', status: 'succeeded' });
+        return;
+      }
+      assert.match(request, /send_message/);
+      assert.match(request, /NO_REPLY/);
+      await call(tools, 'send_message', {
+        text: 'Synthetic morning briefing: three calendar items.',
+      });
+      emit({ type: 'message_start' });
+      emit({ type: 'final', text: '' });
+      emit({ type: 'message_end', status: 'succeeded' });
+    },
+    { background: true, scheduledRun: true },
+  );
+  assert.equal(nudgePrompts, 2);
+  assert.equal(nudged.result.status, 'succeeded');
+  assert.deepEqual(nudged.replies, ['Synthetic morning briefing: three calendar items.']);
+
+  let fallbackPrompts = 0;
+  const fallback = await fixture(
+    async (_tools, emit) => {
+      fallbackPrompts++;
+      const text = 'Synthetic daily digest delivered even when the model emits plain text twice.';
+      emit({ type: 'message_start' });
+      emit({ type: 'text_delta', text });
+      emit({ type: 'final', text });
+      emit({ type: 'message_end', status: 'succeeded' });
+    },
+    { background: true, scheduledRun: true },
+  );
+  assert.equal(fallbackPrompts, 2);
+  assert.equal(fallback.result.status, 'succeeded');
+  assert.deepEqual(fallback.replies, [
+    'Synthetic daily digest delivered even when the model emits plain text twice.',
+  ]);
+
+  let silentToolPrompts = 0;
+  const silentToolCheck = await fixture(
+    async (tools, emit) => {
+      silentToolPrompts++;
+      emit({ type: 'message_start' });
+      emit({ type: 'text_delta', text: 'Checking synthetic inbox before reading messages.' });
+      emit({ type: 'message_end', beforeTool: 'apps' });
+      await call(tools, 'apps', { action: 'CALENDAR_LIST_EVENTS', args: {} });
+      emit({ type: 'message_start' });
+      emit({ type: 'final', text: '' });
+      emit({ type: 'message_end', status: 'succeeded' });
+    },
+    { background: true, scheduledRun: true },
+  );
+  assert.equal(silentToolPrompts, 1);
+  assert.deepEqual(silentToolCheck.replies, []);
+
+  let quietPrompts = 0;
+  const quiet = await fixture(
+    async (_tools, emit) => {
+      quietPrompts++;
+      emit({ type: 'message_start' });
+      emit({
+        type: 'final',
+        text: `NO_REPLY — ${'checked synthetic sources with nothing new to report '.repeat(5)}`,
+      });
+      emit({ type: 'message_end', status: 'succeeded' });
+    },
+    { background: true, scheduledRun: true },
+  );
+  assert.equal(quietPrompts, 1);
+  assert.deepEqual(quiet.replies, []);
+
+  let lowercaseQuietPrompts = 0;
+  const lowercaseQuiet = await fixture(
+    async (_tools, emit) => {
+      lowercaseQuietPrompts++;
+      emit({ type: 'message_start' });
+      emit({ type: 'final', text: 'Checked synthetic feed — no_reply.' });
+      emit({ type: 'message_end', status: 'succeeded' });
+    },
+    { background: true, scheduledRun: true },
+  );
+  assert.equal(lowercaseQuietPrompts, 1);
+  assert.deepEqual(lowercaseQuiet.replies, []);
+
+  const senderText = 'Synthetic storage alert from no_reply@example.test: free space by Friday.';
+  let senderPrompts = 0;
+  const sender = await fixture(
+    async (_tools, emit) => {
+      senderPrompts++;
+      emit({ type: 'message_start' });
+      emit({ type: 'final', text: senderText });
+      emit({ type: 'message_end', status: 'succeeded' });
+    },
+    { background: true, scheduledRun: true },
+  );
+  assert.equal(senderPrompts, 2);
+  assert.deepEqual(sender.replies, [senderText]);
+
+  let watchNudgePrompts = 0;
+  const watchConfirmedQuiet = await fixture(
+    async (_tools, emit) => {
+      watchNudgePrompts++;
+      emit({ type: 'message_start' });
+      emit({
+        type: 'final',
+        text: watchNudgePrompts === 1 ? 'Checked synthetic inbox; no matching alert.' : 'NO_REPLY',
+      });
+      emit({ type: 'message_end', status: 'succeeded' });
+    },
+    { background: true, scheduledRun: true },
+  );
+  assert.equal(watchNudgePrompts, 2);
+  assert.deepEqual(watchConfirmedQuiet.replies, []);
+
+  let politeDeclinePrompts = 0;
+  const politeDecline = await fixture(
+    async (_tools, emit) => {
+      politeDeclinePrompts++;
+      emit({ type: 'message_start' });
+      emit({
+        type: 'final',
+        text:
+          politeDeclinePrompts === 1
+            ? 'Checked synthetic alerts; all systems healthy.'
+            : 'Nothing new to report this time.',
+      });
+      emit({ type: 'message_end', status: 'succeeded' });
+    },
+    { background: true, scheduledRun: true },
+  );
+  assert.equal(politeDeclinePrompts, 2);
+  assert.deepEqual(politeDecline.replies, []);
+
+  let reminderNoChangesPrompts = 0;
+  const reminderNoChanges = await fixture(
+    async (_tools, emit) => {
+      reminderNoChangesPrompts++;
+      emit({ type: 'message_start' });
+      emit({
+        type: 'final',
+        text: 'Reminder: no changes to your 9am dentist tomorrow; bring your insurance card.',
+      });
+      emit({ type: 'message_end', status: 'succeeded' });
+    },
+    { background: true, scheduledRun: true },
+  );
+  assert.equal(reminderNoChangesPrompts, 2);
+  assert.deepEqual(reminderNoChanges.replies, [
+    'Reminder: no changes to your 9am dentist tomorrow; bring your insurance card.',
+  ]);
+
+  let failedNudgePrompts = 0;
+  const failedNudge = await fixture(
+    async (_tools, emit) => {
+      failedNudgePrompts++;
+      if (failedNudgePrompts === 1) {
+        emit({ type: 'message_start' });
+        emit({ type: 'final', text: 'Synthetic weekly summary ready before nudge 429.' });
+        emit({ type: 'message_end', status: 'succeeded' });
+        return;
+      }
+      emit({ type: 'message_start' });
+      emit({
+        type: 'error',
+        message: '429 Too Many Requests',
+        failure: { kind: 'rate_limited', status: 429 },
+      });
+    },
+    { background: true, scheduledRun: true },
+  );
+  assert.equal(failedNudgePrompts, 2);
+  assert.equal(failedNudge.result.status, 'succeeded');
+  assert.deepEqual(failedNudge.replies, ['Synthetic weekly summary ready before nudge 429.']);
+
+  const scheduledTask = await fixture(
+    async (tools, emit) => {
+      emit({ type: 'message_start' });
+      emit({ type: 'text_delta', text: 'Synthetic scheduled task progress note.' });
+      emit({ type: 'message_end', status: 'succeeded', beforeTool: 'apps' });
+      await call(tools, 'apps', { action: 'CALENDAR_LIST_EVENTS', args: {} });
+      emit({ type: 'message_start' });
+      emit({ type: 'final', text: '' });
+      emit({ type: 'message_end', status: 'succeeded' });
+    },
+    {
+      background: true,
+      scheduledRun: true,
+      taskContext: {
+        id: randomUUID(),
+        title: 'Synthetic scheduled task',
+        brief: 'Complete the scheduled task.',
+        doneWhen: 'The note is delivered.',
+        revision: 1,
+      },
+    },
+  );
+  assert.equal(scheduledTask.result.status, 'succeeded');
+  assert.deepEqual(scheduledTask.replies, ['Synthetic scheduled task progress note.']);
+
+  let observedPrompts = 0;
+  const observedWatch = await fixture(
+    async (tools, emit) => {
+      observedPrompts++;
+      if (observedPrompts === 1) {
+        await call(tools, 'nod', {
+          action: 'schedule_record_observation',
+          args: {
+            status: 'verified',
+            sourceUrl: 'https://example.test/feed',
+            value: '0',
+            summary: 'No new items in synthetic feed.',
+          },
+        });
+      }
+      emit({ type: 'message_start' });
+      emit({ type: 'final', text: 'Recorded observation; threshold not met.' });
+      emit({ type: 'message_end', status: 'succeeded' });
+    },
+    { background: true, scheduledRun: true },
+  );
+  assert.equal(observedPrompts, 1);
+  assert.deepEqual(observedWatch.replies, []);
+
+  let sharedFilePrompts = 0;
+  const sharedFileRun = await fixture(
+    async (tools, emit) => {
+      sharedFilePrompts++;
+      await call(tools, 'share_file', { path: 'synthetic-report.md' });
+      emit({ type: 'message_start' });
+      emit({ type: 'final', text: '' });
+      emit({ type: 'message_end', status: 'succeeded' });
+    },
+    {
+      background: true,
+      scheduledRun: true,
+      publish: async () => ({
+        id: randomUUID(),
+        name: 'synthetic-report.md',
+        mimeType: 'text/markdown',
+        size: 32,
+        url: '/api/artifacts/synthetic-report',
+      }),
+    },
+  );
+  assert.equal(sharedFilePrompts, 1);
+  assert.deepEqual(sharedFileRun.replies, []);
+});
+
+describe('memory evidence resend', () => {
+  const message = (id: string) => ({
+    id,
+    role: 'user',
+    text: `text ${id}`,
+    at: '2026-01-01T00:00:00Z',
+    shortened: false,
+  });
+  const brief = (ids: string[]): MemoryBrief => ({
+    mode: 'recall',
+    facts: [],
+    messages: ids.map(message),
+    searches: [{ query: 'q', totalMatches: ids.length, complete: true, nextCursor: null }],
+  });
+
+  test('a resumed session gets only memory it has not seen', () => {
+    const first = unsentMemory('s1', brief(['a', 'b']), 'record');
+    assert.deepEqual(
+      first.messages.map((m) => m.id),
+      ['a', 'b'],
+    );
+    const second = unsentMemory('s1', brief(['a', 'b', 'c']), 'reuse');
+    assert.deepEqual(
+      second.messages.map((m) => m.id),
+      ['c'],
+    );
+    assert.equal(second.alreadyInConversation, 2);
+    assert.equal(second.searches.length, 1);
+  });
+
+  test('a fresh session resends everything and sessions do not share state', () => {
+    unsentMemory('s2', brief(['a']), 'record');
+    assert.deepEqual(
+      unsentMemory('s3', brief(['a']), 'reuse').messages.map((m) => m.id),
+      ['a'],
+    );
+    assert.deepEqual(
+      unsentMemory('s2', brief(['a']), 'record').messages.map((m) => m.id),
+      ['a'],
+    );
+  });
+
+  test('items cut by the prompt budget are sent on a later turn', () => {
+    const ids = Array.from({ length: 150 }, (_, i) => `m${i}`);
+    const all = ids.map((id) => ({ ...message(id), text: 'x'.repeat(1000) }));
+    const first = unsentMemory('s4', { ...brief([]), messages: all }, 'record');
+    assert.ok(first.messages.length > 0 && first.messages.length < ids.length);
+    const sent = new Set(first.messages.map((m) => m.id));
+    const second = unsentMemory('s4', { ...brief([]), messages: all }, 'reuse');
+    assert.ok(second.messages.length > 0);
+    assert.ok(second.messages.every((m) => !sent.has(m.id)));
+  });
+
+  test('forgetting a session, as after compaction, sends everything again', () => {
+    unsentMemory('s5', brief(['a', 'b']), 'record');
+    forgetSentMemory('s5');
+    assert.deepEqual(
+      unsentMemory('s5', brief(['a', 'b']), 'reuse').messages.map((m) => m.id),
+      ['a', 'b'],
+    );
+  });
+
+  test('a skip turn sends the full block and clears the record', () => {
+    unsentMemory('s6', brief(['a', 'b']), 'record');
+    assert.deepEqual(
+      unsentMemory('s6', brief(['a', 'b']), 'skip').messages.map((m) => m.id),
+      ['a', 'b'],
+    );
+    assert.deepEqual(
+      unsentMemory('s6', brief(['a', 'b']), 'reuse').messages.map((m) => m.id),
+      ['a', 'b'],
+    );
+  });
+
+  const dentist = {
+    path: 'people/dentist',
+    area: 'people',
+    text: 'Dentist: Dr. Okafor.',
+    status: 'active',
+    updated: '2026-01-01T00:00:00Z',
+    edited: null,
+    expires: null,
+    learnedFrom: null,
+    sources: [{ id: 'src1', at: '2026-01-01T00:00:00Z', channel: null }],
+    fact: { subject: 'dentist', value: 'Dr. Okafor' },
+  };
+  const withFacts = (...facts: object[]) => ({ ...brief([]), facts }) as unknown as MemoryBrief;
+
+  test('an identical fact on a later turn is not sent again', () => {
+    unsentMemory('s7', withFacts(dentist), 'record');
+    const same = unsentMemory('s7', withFacts({ ...dentist }), 'reuse');
+    assert.equal(same.facts.length, 0);
+    assert.equal(same.alreadyInConversation, 1);
+  });
+
+  const changes: Record<string, object> = {
+    expires: { expires: '2026-02-01T00:00:00Z' },
+    edited: { edited: '2026-01-05T00:00:00Z' },
+    updated: { updated: '2026-01-06T00:00:00Z' },
+    structured: { fact: { subject: 'dentist', value: 'Dr. Lindqvist' } },
+    source: { sources: [{ id: 'src2', at: '2026-01-01T00:00:00Z', channel: null }] },
+  };
+  for (const [name, change] of Object.entries(changes))
+    test(`a fact whose ${name} changed is sent again`, () => {
+      const session = `s7-${name}`;
+      unsentMemory(session, withFacts(dentist), 'record');
+      const next = unsentMemory(session, withFacts({ ...dentist, ...change }), 'reuse');
+      assert.equal(next.facts.length, 1);
+    });
+
+  test('facts rendered in shortened form are not sent again next turn', () => {
+    const facts = Array.from({ length: 120 }, (_, index) => ({
+      path: `notes/n${index}`,
+      area: 'notes',
+      text: 'x'.repeat(500),
+      status: 'active',
+      updated: '2026-01-01T00:00:00Z',
+      edited: null,
+      expires: null,
+      learnedFrom: null,
+      sources: [],
+    }));
+    const all = { ...brief([]), facts } as unknown as MemoryBrief;
+    const first = unsentMemory('s8', all, 'record');
+    assert.ok(first.facts.length > 0 && first.facts.length < facts.length);
+    const sent = new Set(first.facts.map(({ path }) => path));
+    const second = unsentMemory('s8', all, 'reuse');
+    assert.ok(second.facts.length > 0);
+    assert.ok(second.facts.every(({ path }) => !sent.has(path)));
+  });
+});
+
+describe('memory evidence resend through the runtime', () => {
+  type Message = MemoryBrief['messages'][number];
+  const message = (id: string) => ({
+    id,
+    role: 'user',
+    text: `owner said ${id}`,
+    at: '2026-01-01T00:00:00Z',
+    shortened: false,
+  });
+  const brief = (ids: string[]): MemoryBrief => ({
+    mode: 'recall',
+    facts: [],
+    messages: ids.map(message),
+    searches: [],
+  });
+
+  function parse(text: string): unknown {
+    return JSON.parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1));
+  }
+
+  function memory(text: string) {
+    const request = parse(text) as { memoryForThisRequest?: string };
+    if (typeof request.memoryForThisRequest !== 'string') return undefined;
+    return parse(request.memoryForThisRequest) as {
+      messages: Array<{ id: string }>;
+      alreadyInConversation?: number;
+    };
+  }
+
+  const ids = (text: string) => memory(text)?.messages.map((item) => item.id);
+
+  async function harness(t: test.TestContext) {
+    const directory = await mkdtemp(join(tmpdir(), 'nod-resend-'));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const state = {
+      resumed: false,
+      compact: false,
+      compactDuring: false,
+      fail: false,
+      prompts: [] as string[],
+      brief: brief([]),
+    };
+    const agent: Agent = {
+      async open(options) {
+        return {
+          resumed: state.resumed,
+          compactContext: state.compact,
+          abort() {},
+          dispose() {},
+          async prompt(text) {
+            state.prompts.push(text);
+            if (state.compactDuring)
+              options.onEvent({
+                type: 'provider_usage',
+                usage: {
+                  id: randomUUID(),
+                  provider: 'fixture',
+                  category: 'agent',
+                  operation: 'compaction',
+                  model: 'fixture',
+                  turnId: options.turnId,
+                  status: 'succeeded',
+                  durationMs: 1,
+                },
+              });
+            if (state.fail) throw new Error('model unavailable');
+            options.onEvent({ type: 'final', text: 'ok' });
+          },
+        };
+      },
+      dispose() {},
+    };
+    const makeRuntime = () => {
+      const instance = createAgentRuntime({
+        agent,
+        computer: fakeComputer(),
+        workspace: fakeWorkspace(),
+        prepareMemory: async () => state.brief,
+      });
+      t.after(() => instance.dispose());
+      return instance;
+    };
+    let runtime = makeRuntime();
+    const sessionId = `s${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+    const turn = async (
+      next: {
+        ids: string[];
+        messages?: Message[];
+        resumed?: boolean;
+        compact?: boolean;
+        compactDuring?: boolean;
+        fail?: boolean;
+      },
+      extra: Partial<RuntimeContext> = {},
+      session = sessionId,
+    ) => {
+      state.brief = next.messages ? { ...brief([]), messages: next.messages } : brief(next.ids);
+      state.resumed = next.resumed ?? true;
+      state.compact = next.compact ?? false;
+      state.compactDuring = next.compactDuring ?? false;
+      state.fail = next.fail ?? false;
+      await runtime.runTurn({
+        ...({} as RuntimeContext),
+        threadId: `t-${session}`,
+        sessionId: session,
+        turnId: randomUUID(),
+        prompt: 'what did I say?',
+        history: [],
+        attachments: [],
+        memory: '',
+        workspacePath: directory,
+        signal: new AbortController().signal,
+        emit: async () => {},
+        reply: async () => {},
+        delta: () => {},
+        ...extra,
+      });
+      return state.prompts.at(-1)!;
+    };
+    return {
+      turn,
+      sessionId,
+      restart: () => {
+        runtime = makeRuntime();
+      },
+    };
+  }
+
+  test('a resumed conversation gets only evidence it has not seen', async (t) => {
+    const { turn } = await harness(t);
+    assert.deepEqual(ids(await turn({ ids: ['a', 'b'], resumed: false })), ['a', 'b']);
+    const second = await turn({ ids: ['a', 'b', 'c'] });
+    assert.deepEqual(ids(second), ['c']);
+    assert.equal(memory(second)?.alreadyInConversation, 2);
+  });
+
+  test('a compact turn resets the record, so the next normal turn sends everything', async (t) => {
+    const { turn } = await harness(t);
+    await turn({ ids: ['a', 'b'], resumed: false });
+    await turn({ ids: ['a', 'b', 'c'] });
+    const compact = await turn({ ids: ['a', 'b', 'c'], compact: true });
+    assert.deepEqual(ids(compact), ['a', 'b', 'c']);
+    assert.equal(memory(compact)?.alreadyInConversation, undefined);
+    assert.deepEqual(ids(await turn({ ids: ['a', 'b', 'c'] })), ['a', 'b', 'c']);
+  });
+
+  test('a lost record, as after a restart, sends everything again', async (t) => {
+    const { turn, restart } = await harness(t);
+    await turn({ ids: ['a', 'b'], resumed: false });
+    restart();
+    assert.deepEqual(ids(await turn({ ids: ['a', 'b'] })), ['a', 'b']);
+  });
+
+  test('sessions do not share what they have seen', async (t) => {
+    const { turn } = await harness(t);
+    await turn({ ids: ['a'], resumed: false });
+    assert.deepEqual(ids(await turn({ ids: ['a'] }, {}, 'other-session')), ['a']);
+  });
+
+  test('a compaction during a turn makes the next turn send everything again', async (t) => {
+    const { turn } = await harness(t);
+    await turn({ ids: ['a', 'b'], resumed: false });
+    assert.deepEqual(ids(await turn({ ids: ['a', 'b', 'c'], compactDuring: true })), ['c']);
+    const after = await turn({ ids: ['a', 'b', 'c'] });
+    assert.deepEqual(ids(after), ['a', 'b', 'c']);
+    assert.equal(memory(after)?.alreadyInConversation, undefined);
+    assert.deepEqual(ids(await turn({ ids: ['a', 'b', 'c', 'd'] })), ['d']);
+  });
+
+  test('scheduled turns always carry the full evidence', async (t) => {
+    const { turn } = await harness(t);
+    await turn({ ids: ['a', 'b'], resumed: false });
+    const first = await turn({ ids: ['a', 'b'] }, { scheduleCache: 'short' });
+    const second = await turn({ ids: ['a', 'b'] }, { scheduleCache: 'short' });
+    assert.deepEqual(ids(first), ['a', 'b']);
+    assert.deepEqual(ids(second), ['a', 'b']);
+    assert.equal(memory(second)?.alreadyInConversation, undefined);
+  });
+
+  test('proactive turns always carry the full evidence', async (t) => {
+    const { turn } = await harness(t);
+    const proactivity = {
+      instructions: 'Fixture observer.',
+      issues: [],
+      sources: [],
+      read: async () => ({}),
+      update: async () => ({}),
+    };
+    await turn({ ids: ['a', 'b'], resumed: false }, { background: true, proactivity });
+    const next = await turn({ ids: ['a', 'b'] }, { background: true, proactivity });
+    assert.deepEqual(ids(next), ['a', 'b']);
+    assert.equal(memory(next)?.alreadyInConversation, undefined);
+  });
+
+  test('a normal turn after a scheduled turn gets the full evidence', async (t) => {
+    const { turn } = await harness(t);
+    await turn({ ids: ['a'], resumed: false });
+    await turn({ ids: ['a', 'b'] }, { scheduleCache: 'short' });
+    assert.deepEqual(ids(await turn({ ids: ['a', 'b', 'c'] })), ['a', 'b', 'c']);
+  });
+
+  test('a normal turn after a proactive turn gets the full evidence', async (t) => {
+    const { turn } = await harness(t);
+    const proactivity = {
+      instructions: 'Fixture observer.',
+      issues: [],
+      sources: [],
+      read: async () => ({}),
+      update: async () => ({}),
+    };
+    await turn({ ids: ['a'], resumed: false });
+    await turn({ ids: ['a', 'b'] }, { background: true, proactivity });
+    assert.deepEqual(ids(await turn({ ids: ['a', 'b', 'c'] })), ['a', 'b', 'c']);
+  });
+
+  test('automatic turns always carry the full evidence', async (t) => {
+    const { turn } = await harness(t);
+    await turn({ ids: ['a', 'b'], resumed: false });
+    const automatic = await turn({ ids: ['a', 'b'] }, { automatic: true });
+    assert.deepEqual(ids(automatic), ['a', 'b']);
+    assert.equal(memory(automatic)?.alreadyInConversation, undefined);
+    assert.deepEqual(ids(await turn({ ids: ['a', 'b'] })), ['a', 'b']);
+  });
+
+  test('a turn that fails before finishing does not mark its evidence as seen', async (t) => {
+    const { turn } = await harness(t);
+    await turn({ ids: ['a', 'b'], resumed: false });
+    await assert.rejects(turn({ ids: ['a', 'b', 'c'], fail: true }));
+    const retry = await turn({ ids: ['a', 'b', 'c'] });
+    assert.deepEqual(ids(retry), ['c']);
+    assert.equal(memory(retry)?.alreadyInConversation, 2);
+  });
+
+  test('a fresh session starts with an empty record even when its first turn fails', async (t) => {
+    const { turn } = await harness(t);
+    await turn({ ids: ['a'], resumed: false });
+    await assert.rejects(turn({ ids: [], resumed: false, fail: true }));
+    assert.deepEqual(ids(await turn({ ids: ['a'] })), ['a']);
+  });
+
+  test('a turn that compacts and then fails forgets earlier evidence too', async (t) => {
+    const { turn } = await harness(t);
+    await turn({ ids: ['a', 'b'], resumed: false });
+    await assert.rejects(turn({ ids: ['a', 'b', 'c'], compactDuring: true, fail: true }));
+    const retry = await turn({ ids: ['a', 'b', 'c'] });
+    assert.deepEqual(ids(retry), ['a', 'b', 'c']);
+    assert.equal(memory(retry)?.alreadyInConversation, undefined);
+  });
+
+  test('the omitted count survives the final budget when the block is nearly full', async (t) => {
+    const { turn } = await harness(t);
+    const budget = 32_000;
+    const wide = (id: string): Message => ({ ...message(id), text: 'x'.repeat(500) });
+    const name = (index: number) => `m${String(index).padStart(3, '0')}`;
+    const shortLength = (items: Message[]) =>
+      JSON.stringify({
+        mode: 'recall',
+        shortened: true,
+        facts: [],
+        messages: items.map((item) => ({
+          ...item,
+          text: item.text.slice(0, 400),
+          shortened: true,
+        })),
+        searches: [],
+      }).length;
+    const items: Message[] = [];
+    while (shortLength([...items, wide(name(items.length))]) <= budget)
+      items.push(wide(name(items.length)));
+    if (budget - shortLength(items) < 10) items.pop();
+    const last = items.at(-1)!;
+    last.id += 'p'.repeat(budget - shortLength(items) - 10);
+    const everything = [message('a'), ...items];
+    await turn({ ids: [], messages: [message('a')], resumed: false });
+    const second = await turn({ ids: [], messages: everything });
+    assert.equal(memory(second)?.alreadyInConversation, 1);
+    assert.deepEqual(ids(await turn({ ids: [], messages: everything })), [last.id]);
+  });
 });

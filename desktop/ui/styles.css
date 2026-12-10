@@ -74,8 +74,12 @@ button:focus-visible {
   border: 0;
   background: transparent;
   color: var(--foreground);
+  font-size: var(--text-control);
   text-decoration: underline;
   text-underline-offset: 4px;
+}
+.ob-frame-footer .ob-welcome-note {
+  margin: 8px auto 0;
 }
 
 .setup-entry-actions {
@@ -158,4 +162,23 @@ button:focus-visible {
   padding: 4px 0;
   background: transparent;
   color: var(--foreground);
+}
+
+.server-modes {
+  display: grid;
+  gap: 12px;
+  margin: 0 0 8px;
+  padding: 16px;
+  border-radius: 12px;
+  background: var(--surface-inset);
+  list-style: none;
+}
+
+.server-modes li {
+  display: grid;
+  gap: 2px;
+}
+
+.server-modes span {
+  color: var(--text-secondary);
 }

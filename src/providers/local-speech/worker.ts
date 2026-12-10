@@ -4,7 +4,6 @@ import { dirname, join } from 'node:path';
 import {
   env,
   pipeline,
-  RawAudio,
   Tensor,
   AutoTokenizer,
   StyleTextToSpeech2Model,
@@ -13,6 +12,7 @@ import { phonemize } from '@pedrobef/vozz/g2p';
 import { phonemizeSpeech } from './phonemizer.ts';
 import { localSpeechModels } from './models.ts';
 import { decodeLocalAudio } from './audio.ts';
+import { encodeOggOpus } from './ogg-opus.ts';
 import {
   localSpeechCacheMarker,
   localTranscriptionCacheMarker,
@@ -105,7 +105,7 @@ async function prepare(id: number, transcription: boolean) {
         );
         if (!response.ok || !response.body) {
           await response.body?.cancel().catch(() => {});
-          throw new Error('download');
+          throw new Error(`download ${model.name}/${file.path}: HTTP ${response.status}`);
         }
         const handle = await open(temporary, 'w', 0o600);
         const reader = response.body.getReader();
@@ -116,12 +116,13 @@ async function prepare(id: number, transcription: boolean) {
             const next = await reader.read();
             if (next.done) break;
             size += next.value.length;
-            if (size > file.size) throw new Error('download');
+            if (size > file.size) throw new Error(`download ${model.name}/${file.path}: too large`);
             hash.update(next.value);
             await handle.writeFile(next.value);
             progress(size);
           }
-          if (size !== file.size || hash.digest('hex') !== file.sha256) throw new Error('download');
+          if (size !== file.size || hash.digest('hex') !== file.sha256)
+            throw new Error(`download ${model.name}/${file.path}: size or checksum mismatch`);
         } finally {
           await handle.close();
           await reader.cancel().catch(() => {});
@@ -148,7 +149,7 @@ async function generate(text: string, voice: LocalVoice) {
   const phonemes = language === 'pt-br' ? phonemize(text) : await phonemizeSpeech(text, language);
   const { input_ids } = synthesizer!.tokenizer(phonemes, { truncation: false });
   const length = input_ids.dims.at(-1)!;
-  if (length > 512) throw new Error('length');
+  if (length > 512) throw new Error('tokens');
   let styles = voiceStyles.get(voice);
   if (!styles) {
     const bytes = await readFile(join(cacheDir, 'kokoro', 'voices', `${voice}.bin`));
@@ -161,7 +162,7 @@ async function generate(text: string, voice: LocalVoice) {
     style: new Tensor('float32', styles.slice(offset, offset + 256), [1, 256]),
     speed: new Tensor('float32', [1], [1]),
   });
-  return new RawAudio(waveform.data, 24000);
+  return waveform.data as Float32Array;
 }
 
 async function synthesize(text: string, voice: LocalVoice) {
@@ -176,11 +177,11 @@ async function synthesize(text: string, voice: LocalVoice) {
       if (/[\uD800-\uDBFF]/.test(remaining[end - 1])) end--;
     }
     const part = remaining.slice(0, end);
-    const audio = await generate(part, voice);
+    const chunk = await generate(part, voice);
     remaining = remaining.slice(end).trimStart();
-    count += audio.data.length;
+    count += chunk.length;
     if (count > 24000 * 300) throw new Error('length');
-    chunks.push(audio.data);
+    chunks.push(chunk);
   }
   const samples = new Float32Array(count);
   let offset = 0;
@@ -188,7 +189,8 @@ async function synthesize(text: string, voice: LocalVoice) {
     samples.set(chunk, offset);
     offset += chunk.length;
   }
-  return new Uint8Array(await new RawAudio(samples, 24000).toBlob().arrayBuffer());
+  if (!samples.length) throw new Error('empty');
+  return encodeOggOpus(samples, 24000);
 }
 
 async function detectLanguage(samples: Float32Array) {
@@ -279,9 +281,17 @@ process.on('message', async (raw: unknown) => {
       id: message.id,
       type: 'failed',
       reason:
-        error instanceof Error && ['format', 'length', 'silence'].includes(error.message)
+        error instanceof Error && ['format', 'length', 'silence', 'tokens'].includes(error.message)
           ? error.message
           : 'failed',
+      ...(message.method === 'prepare'
+        ? {
+            detail: (error instanceof Error
+              ? `${error.name}: ${error.message} ${Object(error.cause).code ?? ''}`
+              : String(error)
+            ).slice(0, 500),
+          }
+        : {}),
     });
   } finally {
     busy = false;

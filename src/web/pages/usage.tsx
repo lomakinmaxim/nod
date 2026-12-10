@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { Collapsible } from '@base-ui/react/collapsible';
+import { NumberField } from '@base-ui/react/number-field';
 import {
   CalendarClock,
   ChevronRight,
@@ -20,12 +22,7 @@ import {
   trustStepPage as stepPage,
 } from '../../shared/trust';
 import { modelSource, type ModelsResponse } from '../../shared/models';
-import type {
-  VaultActivity,
-  VaultActivityEntry,
-  VaultListEntry,
-  VaultSession,
-} from '../../shared/contracts';
+import type { VaultActivity, VaultActivityEntry, VaultListEntry } from '../../shared/contracts';
 import { usePageData } from '../hooks/use-page-data';
 import { api, errorMessage } from '../lib/api';
 import { navigate } from '../lib/navigation';
@@ -40,10 +37,10 @@ import {
 } from '../lib/date-format';
 import { PageTitle } from '../components/page-title';
 import { StatementValue } from '../components/statement-value';
-import { Button, Input, Loading, Notice } from '../components/ui';
+import { Button, Loading, Notice } from '../components/ui';
 import { VaultUse } from '../components/vault-activity';
 import { money } from '../lib/money';
-import { vaultItems } from './vault';
+import { WorkspaceCommandDialog, WorkspaceCommandLine } from '../components/workspace-command';
 
 const day = 86_400_000;
 const sources: Record<TrustSource, { icon: typeof Zap; label: string }> = {
@@ -60,7 +57,7 @@ const outsideNames: Record<TrustOutside['kind'], string> = {
   email: 'email checks',
   memory: 'memory upkeep',
   style: 'writing style',
-  ideas: 'first task ideas',
+  ideas: 'task and schedule ideas',
   other: 'other work',
 };
 
@@ -72,7 +69,7 @@ function date(ms: number, format: DateFormat) {
   });
 }
 
-function saveLimits(body: { monthlyUsd: number | null }) {
+function saveLimits(body: { monthlyUsd?: number | null; preparationUsd?: number }) {
   return api('/api/trust/limit', { method: 'PUT', body: JSON.stringify(body) });
 }
 
@@ -221,23 +218,29 @@ function Month({ view }: { view: TrustView }) {
   );
 }
 
+const limitFormat = { maximumFractionDigits: 2, useGrouping: false };
+
 function MonthlyLimit({
   view,
   resets,
   onSaved,
+  preparation = false,
 }: {
   view: TrustView;
+  preparation?: boolean;
   resets: string;
   onSaved(): void;
 }) {
-  const [draft, setDraft] = useState(String(view.limit?.monthlyUsd ?? ''));
+  const [draft, setDraft] = useState<number | null>(
+    preparation ? (view.preparation?.monthlyUsd ?? 5) : (view.limit?.monthlyUsd ?? null),
+  );
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   async function save(monthlyUsd: number | null) {
     setBusy(true);
     setError('');
     try {
-      await saveLimits({ monthlyUsd });
+      await saveLimits(preparation ? { preparationUsd: monthlyUsd! } : { monthlyUsd });
       onSaved();
     } catch (cause) {
       setError(errorMessage(cause));
@@ -246,29 +249,37 @@ function MonthlyLimit({
   }
   function submit(event: FormEvent) {
     event.preventDefault();
-    const value = Number(draft);
-    if (Number.isFinite(value) && value >= 1) void save(value);
+    if (draft !== null && draft >= 1) void save(draft);
     else setError('Enter a limit of at least $1.');
   }
   return (
     <form className="usage-limit-form" onSubmit={submit}>
       <label className="usage-limit-input">
         <span aria-hidden="true">$</span>
-        <Input
-          type="number"
-          inputMode="decimal"
-          min={1}
-          step={0.01}
+        <NumberField.Root
           value={draft}
-          autoFocus
-          aria-label="Monthly limit in US dollars"
-          onChange={(event) => setDraft(event.target.value)}
-        />
+          onValueChange={setDraft}
+          min={1}
+          allowOutOfRange
+          step={0.01}
+          format={limitFormat}
+        >
+          <NumberField.Input
+            className="input"
+            inputMode="decimal"
+            autoFocus
+            aria-label={
+              preparation
+                ? 'Monthly preparation allowance in US dollars'
+                : 'Monthly limit in US dollars'
+            }
+          />
+        </NumberField.Root>
       </label>
-      <Button size="sm" type="submit" disabled={busy || !draft}>
+      <Button size="sm" type="submit" disabled={busy || draft === null}>
         Save
       </Button>
-      {view.limit && (
+      {view.limit && !preparation && (
         <Button
           type="button"
           size="sm"
@@ -280,8 +291,13 @@ function MonthlyLimit({
         </Button>
       )}
       <small>
-        At the limit, new requests pause until {resets}.
-        {(view.month.planUsd > 0 || view.month.unpriced) && ' Only paid usage counts.'}
+        {preparation
+          ? 'At the allowance, automatic preparation pauses'
+          : 'At the limit, new requests pause'}{' '}
+        until {resets}.
+        {!preparation &&
+          (view.month.planUsd > 0 || view.month.unpriced) &&
+          ' Only paid usage counts.'}
       </small>
       {error && <Notice>{error}</Notice>}
     </form>
@@ -315,12 +331,37 @@ function UsageSummary({
       }}
     />
   );
+  const preparationLimit = view.preparation && (
+    <p className="usage-sentence">
+      Automatic preparation has used {money(view.preparation.spentUsd)} of{' '}
+      <StatementValue
+        text={money(view.preparation.monthlyUsd)}
+        label="Monthly preparation allowance"
+      >
+        {(close) => (
+          <MonthlyLimit
+            view={view}
+            resets={resets}
+            preparation
+            onSaved={() => {
+              close();
+              onSaved();
+            }}
+          />
+        )}
+      </StatementValue>{' '}
+      this month{view.preparation.reached ? ' and is paused' : ''}.
+      {Boolean(view.preparation.reservedUsd) &&
+        ` ${money(view.preparation.reservedUsd!)} is held for requests without a final cost.`}
+    </p>
+  );
   if (plan)
     return (
       <div className="usage-overview">
         <p className="statement-summary usage-sentence">
           Your usage comes from your <strong>{plan}</strong>.
         </p>
+        {preparationLimit}
         {limit?.reached && (
           <Notice kind="info">
             An existing API spending limit is pausing new requests. You can review it with an API
@@ -331,6 +372,7 @@ function UsageSummary({
     );
   return (
     <div className="usage-overview">
+      {preparationLimit}
       <p className="statement-summary usage-sentence">
         Your usage is{' '}
         <StatementValue
@@ -379,10 +421,12 @@ function StepLine({
   step,
   showCosts,
   format,
+  onCommand,
 }: {
   step: TrustStep;
   showCosts: boolean;
   format: DateFormat;
+  onCommand(id: string): void;
 }) {
   const text = [step.title, step.detail, step.because && becauseText(step.because)]
     .filter(Boolean)
@@ -390,11 +434,15 @@ function StepLine({
   return (
     <>
       <time dateTime={step.at}>{formatTime(step.at, format, { seconds: true })}</time>
-      <span className="usage-log-text" title={text}>
-        <b>{step.title}</b>
-        {step.detail && <span> · {step.detail}</span>}
-        {step.because && <small> · {becauseText(step.because)}</small>}
-      </span>
+      {step.command ? (
+        <WorkspaceCommandLine command={step.command} onOpen={() => onCommand(step.command!.id)} />
+      ) : (
+        <span className="usage-log-text" title={text}>
+          <b>{step.title}</b>
+          {step.detail && <span> · {step.detail}</span>}
+          {step.because && <small> · {becauseText(step.because)}</small>}
+        </span>
+      )}
       {showCosts && step.costUsd !== undefined && (
         <span className="usage-log-cost">{money(step.costUsd)}</span>
       )}
@@ -417,11 +465,19 @@ function TrustLog({
   const [pages, setPages] = useState<Map<number, TrustStep[]>>(() => new Map());
   const [range, setRange] = useState<[number, number]>([0, stepOverscan * 2]);
   const [error, setError] = useState('');
-  const loading = useRef(new Set<number>());
+  const [commandId, setCommandId] = useState<string | null>(null);
+  const loading = useRef(new Map<number, AbortController>());
   const list = useRef<HTMLOListElement>(null);
   useEffect(() => {
+    const pending = loading.current;
+    for (const controller of pending.values()) controller.abort();
+    pending.clear();
     setPages((current) => (current.size ? new Map() : current));
-  }, [total]);
+    return () => {
+      for (const controller of pending.values()) controller.abort();
+      pending.clear();
+    };
+  }, [first.data]);
   useEffect(() => {
     const target = list.current;
     if (!target || !total) return;
@@ -459,21 +515,29 @@ function TrustLog({
     const to = Math.floor(Math.max(range[1] - 1, 0) / stepPage);
     for (let page = Math.max(from, 1); page <= to; page++) {
       if (pages.has(page) || loading.current.has(page)) continue;
-      loading.current.add(page);
-      api<StepPage>(`${path}?offset=${page * stepPage}`)
+      const controller = new AbortController();
+      loading.current.set(page, controller);
+      api<StepPage>(`${path}?offset=${page * stepPage}`, { signal: controller.signal })
         .then(
-          (result) => setPages((current) => new Map(current).set(page, result.steps)),
-          (cause) => setError(errorMessage(cause)),
+          (result) => {
+            if (!controller.signal.aborted)
+              setPages((current) => new Map(current).set(page, result.steps));
+          },
+          (cause) => {
+            if (!controller.signal.aborted) setError(errorMessage(cause));
+          },
         )
-        .finally(() => loading.current.delete(page));
+        .finally(() => {
+          if (loading.current.get(page) === controller) loading.current.delete(page);
+        });
     }
-  }, [error, pages, path, range, total]);
+  }, [error, first.data, pages, path, range, total]);
   const stepAt = (index: number) =>
     index < stepPage
       ? first.data?.steps[index]
       : pages.get(Math.floor(index / stepPage))?.[index % stepPage];
   return (
-    <div className="usage-log" id={`usage-log-${entry.id}`}>
+    <div className="usage-log">
       {first.error ? (
         <Notice>{first.error}</Notice>
       ) : !first.data ? (
@@ -498,7 +562,12 @@ function TrustLog({
                   className={step?.failed ? 'is-failed' : undefined}
                 >
                   {step ? (
-                    <StepLine step={step} showCosts={showCosts} format={format} />
+                    <StepLine
+                      step={step}
+                      showCosts={showCosts}
+                      format={format}
+                      onCommand={setCommandId}
+                    />
                   ) : (
                     <span className="usage-log-pending" aria-label="Loading" />
                   )}
@@ -529,6 +598,7 @@ function TrustLog({
           Show in chat
         </button>
       )}
+      {commandId && <WorkspaceCommandDialog id={commandId} onClose={() => setCommandId(null)} />}
     </div>
   );
 }
@@ -542,20 +612,13 @@ function TrustRow({
   showCosts: boolean;
   format: DateFormat;
 }) {
-  const [open, setOpen] = useState(false);
   const { icon: Icon, label } = sources[entry.source];
   const changes = [
     ...new Set(entry.actions.filter((action) => !action.read).map((action) => action.label)),
   ];
   return (
-    <>
-      <button
-        type="button"
-        className="vault-use usage-row"
-        aria-expanded={open}
-        aria-controls={`usage-log-${entry.id}`}
-        onClick={() => setOpen(!open)}
-      >
+    <Collapsible.Root>
+      <Collapsible.Trigger className="vault-use usage-row">
         <span className="vault-glyph" aria-hidden="true">
           <Icon size={14} />
         </span>
@@ -574,15 +637,23 @@ function TrustRow({
           </span>
         ) : entry.pricing ? (
           <span className="usage-row-cost is-label">
-            {entry.pricing === 'plan' ? 'ChatGPT plan' : 'No price'}
+            {entry.pricing === 'plan'
+              ? entry.models?.some(
+                  (model) => model.billing === 'plan' && model.provider === 'anthropic',
+                )
+                ? 'Claude plan'
+                : 'ChatGPT plan'
+              : 'No price'}
           </span>
         ) : (
           <span />
         )}
         <ChevronRight size={16} className="usage-chevron" aria-hidden="true" />
-      </button>
-      {open && <TrustLog entry={entry} showCosts={showCosts} format={format} />}
-    </>
+      </Collapsible.Trigger>
+      <Collapsible.Panel>
+        <TrustLog entry={entry} showCosts={showCosts} format={format} />
+      </Collapsible.Panel>
+    </Collapsible.Root>
   );
 }
 
@@ -810,17 +881,13 @@ export function Usage({ hidden = false }: { hidden?: boolean }) {
   const models = usePageData<ModelsResponse>('/api/models');
   const vault = usePageData<VaultActivity>('/api/vault/activity');
   const entries = usePageData<VaultListEntry[]>('/api/vault');
-  const sessions = usePageData<VaultSession[]>('/api/vault/sessions');
-  const items = vaultItems(entries.data ?? [], sessions.data ?? []);
+  const items = entries.data ?? [];
   const selected = models.data?.connections.find(
     (connection) => connection.id === models.data?.selection?.connectionId,
   );
   const plan = selected?.method === 'subscription' ? modelSource(selected) : undefined;
   function opener(entry: VaultActivityEntry) {
-    const item =
-      items.find((value) => value.id === entry.itemId) ??
-      (!entry.itemId &&
-        items.find((value) => value.kind === 'session' && value.origin === entry.origin));
+    const item = items.find((value) => value.id === entry.itemId);
     return item
       ? () => {
           window.history.replaceState({ usage: entry.id }, '');
@@ -838,7 +905,7 @@ export function Usage({ hidden = false }: { hidden?: boolean }) {
       ?.focus();
   }, [ready, hidden]);
   const error = trust.error || vault.error || models.error;
-  const itemsError = entries.error || sessions.error;
+  const itemsError = entries.error;
   return (
     <div className="content-page secondary-page" hidden={hidden}>
       <header className="page-heading secondary-heading">

@@ -1,10 +1,10 @@
 {
-  "version": "0.7.5",
-  "previousTag": "nod-v0.7.4",
-  "source": "3d4a3588fad454ed01ad620274f3a744ed8eb06b",
-  "highlights": "## 🧠 Keep the conversation going\n\nLong chats and model changes now recover better when a model runs out of room. Nod summarizes older context or saves a short checkpoint, while the full chat stays available to search. Large tool results stay in workspace files instead of filling the next request. If your current request alone is too large, Nod asks you to choose a model with more room or reset the conversation. [Models and context](https://nod.n8n.io/docs/connect/models/#models-with-a-small-context-window)\n\n## 🪟 A little more Nod on Windows\n\nWindows gets Nod's own title bar, with colors that follow your light or dark theme. You can also choose **Replay onboarding…** from the tray icon to connect to another server. [Desktop app](https://nod.n8n.io/docs/deploy/desktop-app/)\n\n## Also in this release\n\n- **Usage:** Activity times follow your computer's time zone, so the log reads in your local time.\n- **Gmail:** Before you approve deleting a draft, Nod identifies the draft. It checks the target again before deletion.\n- **Model changes:** OpenAI-compatible servers can read tool history left by another model.",
+  "version": "0.10.11",
+  "previousTag": "nod-v0.10.10",
+  "source": "f0eb06fc2664d0a9e66c860c44c5997dbced0f98",
+  "highlights": "## 📅 Clearer schedule approvals and run costs\n\nWhen Nod suggests a schedule, the approval now reads in plain language instead of raw settings. Approving saves the schedule for reading and drafting. Actions like sending or booking still need your own instruction or standing rule.\n\nSchedule confirmations now appear as a short message instead of a card. Recurring schedules also show the expected cost of one run beside the monthly estimate.\n\n## 🛠️ Clearer error notices in chat\n\nWhen a schedule misses a run or a model request fails, Nod explains the cause in one sentence with a direct action button, such as **Add credits**, **Reconnect**, **Choose another model**, **Try again**, or **Send report**. Open **Details** if you want the full error.\n\n## Also in this release\n\n- **Connected apps first:** When you ask about one of your accounts, Nod now tries your connected app or offers to connect it before opening the website.\n- **Right-to-left languages and onboarding:** Messages in Arabic, Hebrew, and other right-to-left scripts align right to left. First-week starter ideas now try to match your chat language.\n- **Chat and info cards:** Opening a reply notification no longer shows **Return to previous position** when you are already at the bottom. Long values in info cards stack cleanly.\n- **Stability and Windows updates:** Better recovery after local engine or browser disconnects, accent-tolerant saved-login search, and Windows updates that roll back cleanly if an install is interrupted.",
   "video": {
-    "url": "https://github.com/user-attachments/assets/e55ed269-f600-424d-bbae-b14c1db0b1af",
-    "releaseSha256": "3d7b69eeb8832c996ac2a20ab48eadd5c551ce7c22db6184e51ba8f4fcf7672b"
+    "url": "https://github.com/user-attachments/assets/094c8404-ab60-4293-a420-9811178bdc70",
+    "releaseSha256": "c65d6f6bc55a74bdfad31cb9bd1282a6586de6dad33bee0f43d1513322ba3c4a"
   }
 }

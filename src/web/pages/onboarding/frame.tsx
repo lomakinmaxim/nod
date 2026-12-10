@@ -1,5 +1,5 @@
 import type { ReactNode, Ref } from 'react';
-import { MessageSquare } from '../../components/icons';
+import { Bug } from '../../components/icons';
 import { onboardingSteps, type OnboardingStep } from '../../../shared/onboarding';
 import { NodGlyph } from '../../components/motion';
 import { Button } from '../../components/ui';
@@ -9,6 +9,7 @@ const stepNames: Record<OnboardingStep, string> = {
   about: 'About you',
   email: 'Connect your email',
   brain: 'Connect an AI provider',
+  notifications: 'Notifications',
   privacy: 'Help improve Nod',
   join: 'Stay up to date',
 };
@@ -59,10 +60,10 @@ export function OnboardingFrame({
                 size="sm"
                 className="ob-feedback"
                 onClick={onFeedback}
-                aria-label="Feedback"
+                aria-label="Report bug"
               >
-                <MessageSquare size={16} aria-hidden="true" />
-                <span className="ob-header-label">Feedback</span>
+                <Bug size={16} aria-hidden="true" />
+                <span className="ob-header-label">Report bug</span>
               </Button>
             )}
           </div>

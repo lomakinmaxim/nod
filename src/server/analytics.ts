@@ -22,6 +22,14 @@ import {
 import type { RuntimeObservation } from '../ports/agent.ts';
 
 export type { AnalyticsEvent } from './analytics-events.ts';
+type TraceIds = { thread_id: string; turn_id: string };
+
+function safeTraceIds(ids?: TraceIds): TraceIds | undefined {
+  return ids && [ids.thread_id, ids.turn_id].every((id) => /^[0-9a-f]{32}$/.test(id))
+    ? { thread_id: ids.thread_id, turn_id: ids.turn_id }
+    : undefined;
+}
+
 export interface AnalyticsDelivery {
   uuid?: string;
   timestamp?: Date;
@@ -82,7 +90,7 @@ async function installationId(root: string, supplied?: string) {
 }
 
 const hostedProvider = z.enum([...apiKeyModelProviders, 'typesafe']);
-const systemActivity = z.enum(['memory_learning', 'onboarding', 'writing_style']);
+const systemActivity = z.enum(['memory_learning', 'onboarding', 'schedule_ideas', 'writing_style']);
 
 export function analyticsModel(provider: string, model?: string) {
   const hosted = hostedProvider.safeParse(provider).data;
@@ -112,6 +120,7 @@ export function toolUsed(event: Extract<RuntimeObservation, { type: 'tool_end' }
           ? 'web'
           : (analyticsTool.safeParse(event.name).data ?? 'other'),
       outcome: event.status,
+      ...(event.failure ? { failure_reason: event.failure } : {}),
       duration_ms: Number.isFinite(event.durationMs)
         ? Math.max(0, Math.round(event.durationMs))
         : 0,
@@ -126,11 +135,10 @@ export async function createAnalytics(options: {
   dataRoot: string;
   installationId?: string;
   appVersion?: string;
+  withTraceContext?: <T>(operation: (ids: TraceIds) => T) => T;
 }) {
   const appVersion = analyticsVersion.safeParse(options.appVersion).data;
-  const localId = options.provider
-    ? await installationId(options.dataRoot, options.installationId).catch(() => null)
-    : null;
+  const localId = await installationId(options.dataRoot, options.installationId).catch(() => null);
   const available = Boolean(options.provider && localId);
   const personProfileAvailable = Boolean(options.provider?.setPersonProperties && localId);
   const states = new Map<
@@ -142,6 +150,7 @@ export async function createAnalytics(options: {
     owner: string;
     id: string;
     consent: ReturnType<typeof consent>;
+    traceIds?: TraceIds;
     model?: ReturnType<typeof analyticsModel>;
     work?: { work_type: 'immediate' | 'scheduled' | 'background'; owner_requested: boolean };
   }>();
@@ -149,6 +158,7 @@ export async function createAnalytics(options: {
     owner: string;
     activity: z.infer<typeof systemActivity>;
     consent: ReturnType<typeof consent>;
+    traceIds?: TraceIds;
   }>();
   let closed = false;
   function state(owner: string) {
@@ -239,6 +249,7 @@ export async function createAnalytics(options: {
             capture_source: 'server',
             ...(version ? { app_version: version } : {}),
             ...(runId ? { run_id: runId } : {}),
+            ...(context?.traceIds ?? {}),
             ...(run?.work ??
               (system
                 ? {
@@ -315,6 +326,21 @@ export async function createAnalytics(options: {
       expected,
     );
   }
+  function setTeamBotsNotifyRequested(
+    owner: string,
+    requestedAt = new Date().toISOString(),
+    expected?: ReturnType<typeof consent>,
+  ) {
+    return setOwnerPersonProperties(
+      owner,
+      {
+        team_bots_notify_requested: true,
+        team_bots_notify_requested_at: requestedAt,
+      },
+      undefined,
+      expected,
+    );
+  }
   function setUsageData(owner: string, enabled: boolean, revision = state(owner).revision) {
     const current = state(owner);
     if (current.enabled === enabled && current.revision === revision) return;
@@ -329,14 +355,19 @@ export async function createAnalytics(options: {
     }
   }
   return {
+    distinctId: localId ? `local:${localId}` : undefined,
     configuration,
     consent,
     personProfileAvailable,
     setOnboardingProfileAnswers,
     setOnboardingProfileProperties,
     setUpdatesEmail,
-    withRun<T>(owner: string, operation: () => T): T {
-      return runs.run({ owner, id: randomUUID(), consent: consent(owner) }, operation);
+    setTeamBotsNotifyRequested,
+    withRun<T>(owner: string, operation: () => T, traceIds?: TraceIds): T {
+      return runs.run(
+        { owner, id: randomUUID(), consent: consent(owner), traceIds: safeTraceIds(traceIds) },
+        operation,
+      );
     },
     withSystemWork<T>(
       owner: string,
@@ -345,7 +376,12 @@ export async function createAnalytics(options: {
     ): T {
       const parsed = systemActivity.safeParse(activity);
       if (runs.getStore() || systems.getStore() || !parsed.success) return operation();
-      return systems.run({ owner, activity: parsed.data, consent: consent(owner) }, operation);
+      const run = (ids?: TraceIds) =>
+        systems.run(
+          { owner, activity: parsed.data, consent: consent(owner), traceIds: safeTraceIds(ids) },
+          operation,
+        );
+      return options.withTraceContext ? options.withTraceContext(run) : run();
     },
     currentRun(owner: string) {
       const run = runs.getStore();
@@ -440,8 +476,7 @@ export const analyticsRoutes = new Map<
     channel((provider) => (provider === 'telegram' ? 'connect_started' : 'update')),
   ],
   ['POST /api/channel-settings/telegram/pairing', channel('connect_started')],
-  ['POST /api/channel-settings/telegram/confirm', channel('update')],
-  ['POST /api/channel-settings/telegram/user', channel('update')],
+  ['POST /api/channel-settings/whatsapp/phone', channel('connect_started')],
   ['POST /api/channel-settings/whatsapp/pairing', channel('connect_started')],
   ['POST /api/channel-settings/:provider/reconnect', channel('connect_started')],
   ['DELETE /api/channel-settings/whatsapp/pairing', channel('disconnect')],

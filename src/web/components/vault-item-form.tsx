@@ -86,7 +86,7 @@ function AuthenticatorKeyField({ saved, disabled }: { saved: boolean; disabled: 
             name="removeAuthenticator"
             checked={removing}
             disabled={disabled}
-            onChange={(event) => setRemoving(event.target.checked)}
+            onCheckedChange={setRemoving}
           />
           <span>Remove saved key</span>
         </label>
@@ -285,7 +285,7 @@ export function VaultItemForm({
     } catch (error) {
       if (current())
         setError(
-          error instanceof ApiError && error.status === 400
+          error instanceof ApiError
             ? error.message
             : kind === 'card'
               ? 'This card could not be saved. Try again.'

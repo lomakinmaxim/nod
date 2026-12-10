@@ -17,11 +17,13 @@ Open **Usage** in the sidebar (⌘5 in the Mac app, Ctrl+5 in the Windows or Lin
 - **The list.** Your requests and Nod's runs, sign-ins and card submissions, grouped by day. Each row shows the request, when it ran, where it came from, such as **Schedule**, **Activity check** or **Task Nod started**, and what it changed, such as _Gmail: send email_ or _Change a schedule_. A source check that found nothing to prepare says so, and a task's planned check reads **Checked on** with the task's name.
 - **The log.** Select a row to see everything Nod did for it, step by step: each model call with its model, tokens and, when it has one, its cost; each action with what it acted on and, when recorded, why it was allowed, such as _Gmail: send email · lena@example.com · Q3 report · You said "Send Lena the report"_; the other tools it used; its notes along the way; work by helpers, indented; and its reply. When the words that allowed an action are your whole request, it says **You asked for it**. Actions cover connected apps (reads included), local files, steps on websites that click, submit or choose something, and changes to Nod's own schedules, settings, rules, memory and limits. Model calls keep the model recorded at the time, even if you change your selected model later. Each step is one line; point to it to read the whole line. Long logs load as you scroll, even with hundreds of thousands of steps. When the request has a chat message, **Show in chat** opens it.
 
+Workspace commands appear once in the log, with the command and its status. Select one to open its saved output. Running and interrupted commands are included. The log loads output only when you open the command. See [Watch Nod's commands](/use/workspace/#watch-nods-commands).
+
 The on-screen list and opened logs show times in your computer's current time zone. The time zone saved in **Settings → General** still controls CSV exports, schedules, quiet hours and the monthly spending period.
 
 With a ChatGPT plan selected, Usage hides cost amounts, forecasts and monthly limit controls, including amounts on older API requests. Their logs still show the recorded models. With an API model selected, recorded API costs are visible again; plan usage stays labeled separately and its API-price estimate is never shown as a charge. A run that used both shows its recorded API cost, marked **API**.
 
-Scroll down to load earlier activity automatically. Select **Export** to download the full log as a CSV file: one row for every step of every request, plus sign-ins and card submissions, with the time to the second in your time zone, the request, where it came from, why each action was allowed and the cost of each model call. Plan-covered and unpriced model calls leave the cost empty. When Usage shows one task or run, Export downloads only its log.
+Scroll down to load earlier activity automatically. Select **Export** to download the full log as a CSV file: one row for every step of every request, plus sign-ins and card submissions, with the time to the second in your time zone, the request, where it came from, why each action was allowed and the cost of each model call. The CSV also has **Command**, **Exit code**, **State** and **Output** columns for recorded workspace commands. Output is limited to the saved tail and can include private file content. Known secrets are removed before the command record is saved. Plan-covered and unpriced model calls leave the cost empty. When Usage shows one task or run, Export downloads only its log.
 
 You can also ask Nod in any chat, including Telegram and WhatsApp, for example "What did you do today?" or "Did you pay anything this week?". It answers from the same records. To get this every evening, ask for it as a [schedule](/use/schedules/).
 
@@ -29,9 +31,17 @@ Sign-ins and card submissions open the saved Vault item when it is still availab
 
 To review or change [standing instructions](/trust/approvals/#standing-instructions), [rules](/trust/approvals/#your-rules) or task check-ins, ask Nod in chat.
 
-Chat messages don't include cost or action receipts. Review spending and app actions in **Usage**. On **Scheduled**, an enabled recurring schedule shows its projected monthly cost once there's priced usage to base it on, and its details show its runs and their recorded costs. A new schedule's projection uses your other schedules' recent runs, your recent requests, or the request that set it up, until it has finished runs of its own. When Nod creates a recurring schedule or changes its timing, its reply states the projection. Plan usage and unpriced runs have no cost amount.
+Chat messages don't include cost or action receipts. Review spending and app actions in **Usage**. On **Scheduled**, an enabled recurring schedule shows its projected cost a month and a run once there's priced usage to base it on, and its details show its runs and their recorded costs. A new schedule's projection uses your other schedules' recent runs, your recent tasks, your recent requests, or the request that set it up, until it has finished runs of its own. The cost a run is the median of the runs it uses, so one unusual run does not move it much. The cost a month is the cost a run times the number of runs in 30 days. When Nod creates a recurring schedule or changes its timing, its reply states both. Plan usage and unpriced runs have no recorded cost amount. If you switch a schedule from a ChatGPT plan to a priced API model, its forecast uses recorded tokens. A run with an unknown supporting charge, such as a review, cannot be used for the forecast.
 
-With an API model selected, select this month's total to see a chart and a forecast, such as "On track for $12.40". It also says how much was background work: source checks, schedules and tasks Nod started, plus work that runs outside any of them, such as email checks, memory upkeep and writing style. Point to or select a day on the chart to see that day’s spend and the total so far. You can also focus the chart and use the arrow keys. Every app action is recorded, reads included.
+With an API model selected, select this month's total to see a chart and a forecast, such as "On track for $12.40". It also says how much was background work: source checks, schedules and tasks Nod started, plus work that runs outside any of them, such as email checks, memory upkeep, writing style and task and schedule ideas. Point to or select a day on the chart to see that day’s spend and the total so far. You can also focus the chart and use the arrow keys. Every app action is recorded, reads included.
+
+Model and schedule forecasts reuse the cost of the main model requests when the model and its recorded rates match the current choice. If the rates changed or were never saved, Nod prices those recorded tokens at the current rates, including long-context tiers. Supporting model work, such as reviews or memory updates, contributes its recorded charge or API-price estimate. A model whose catalog lists zero token rates can still have supporting costs.
+
+A schedule forecast cannot use a run if a successful model request has no known cost and no token counts. A cancelled request with no usage does not prevent the forecast.
+
+Older cache writes without a saved duration use the standard cache-write rate. The usage record combines text and audio tokens, which have different input rates. Native audio forecasts therefore need matching recorded rates. The original amounts are available in Usage and schedule history.
+
+To spend less on work you don't watch, choose a lighter model for schedules and work Nod starts on its own. See [Models for each kind of work](/connect/models/#models-for-each-kind-of-work).
 
 ## How each model is priced
 
@@ -43,7 +53,9 @@ How Nod counts usage depends on how you pay for the model.
 | A ChatGPT plan                                                                                                     | API-price estimate of what your plan covered | Doesn't count | Counts at API prices |
 | A model with no price, such as an [OpenAI-compatible server](/connect/local-models/), a free model or a token plan | **No price**                                 | Doesn't count | Doesn't count        |
 
-Costs are Nod's estimates from each model's API price. Your provider's bill is the final word. Any request whose API price Nod doesn't know shows **No price**, on a ChatGPT plan too, as does a voice reply or transcription without a known price.
+If Nod cannot save usage for a completed model request, voice reply, or transcription, it keeps the result and holds the unsaved usage in memory. Nod tries to save it before another model request, voice reply, or transcription. If that save fails, the new request stops. Saving usage again does not repeat completed work or an app action. If Nod restarts before it saves the usage, that usage can be lost from Usage and monthly-limit accounting.
+
+Costs are Nod's estimates from each model's API price. When OpenRouter reports what it charged for a request, Nod records that amount instead, because the price depends on which provider OpenRouter used. Your provider's bill is the final word. Any request whose API price Nod doesn't know shows **No price**, on a ChatGPT plan too, as does a voice reply or transcription without a known price.
 
 ## Set a monthly limit
 
@@ -82,9 +94,21 @@ Only paid usage with a known price counts toward the limit. See [How each model 
 
 Switching to a ChatGPT plan doesn't remove an existing monthly limit or its recorded API spending. If that limit is already reached, schedules, tasks and background work stay paused, and Nod answers your messages only to change the limit. Tell Nod to raise or remove it, or select an API model to review it in **Usage**.
 
+## Automatic preparation allowance
+
+Automatic preparation has a separate $5 monthly allowance. It starts off for new profiles. Turn it on in **Settings → Notifications**.
+
+In **Usage**, select the preparation allowance to change it. You can also say "Set my preparation allowance to $3". The minimum is $1.
+
+The allowance covers email privacy checks, source reviews, the observer, and tasks Nod starts from those changes. Plan usage counts toward preparation only at a known positive API-price estimate. A plan request without a known price does not start. Plan usage does not count toward the normal monthly spending limit. Your chat requests, schedules, and tasks keep their normal limits.
+
+Nod reserves an estimated maximum before each model request. Parallel requests share the same allowance. A request that cannot fit does not start. Usage shows held funds when the final cost is not yet recorded. An unknown model price blocks automatic preparation. All-zero prices also block it, because those values can mean that the price is unknown. While a model it would use has no price, preparation doesn't start, and **Settings → Notifications** names that model. To turn it back on, choose a priced model in **Settings → Models**. Automatic preparation cannot generate speech. Request audio in chat.
+
+Conservative bounds can pause preparation before its recorded spending reaches the allowance. Preparation can continue next month, or after you raise the allowance. Your normal monthly limit and task check-ins still apply.
+
 ## Task check-ins
 
-A task checks in with you when its spending since your last message to it passes the check-in amount, $5 by default. Nod stops before its next step. It states the cost and what continuing would do, then asks whether to keep going. It includes a completed result only when that helps your decision and you can inspect the result.
+A task checks in with you when its spending since your last message to it passes the check-in amount, $5 by default. Nod stops before its next step. It first shows everything useful it found so far, then states what the task has spent at the moment it asks and what continuing would add, and asks whether to keep going.
 
 - Say yes, and the task continues until it spends that amount again.
 - Say no, and Nod stops the task.
@@ -95,7 +119,7 @@ The count covers every turn of the task and its helpers, so a task that works in
 
 Trust checks and the [decision check](/connect/models/#decision-checks) count toward the monthly limit. Those made during a running task, and its other model calls, also count toward its check-in. The approval-reply check runs before the task resumes. Each request counts once.
 
-An action that your words cover needs one authorization review. If it needs approval, the server formats the question from the saved action and arguments. Reading your answer adds another check. Each extra conversation turn also uses the main model with its session context.
+An action that your words cover needs one authorization review. If it needs approval, the selected text model writes and checks the question and button label in separate requests for most actions. For permanent Gmail deletion, the server writes the question and button label from verified target details without a wording-model request. Reading your answer adds another check. Each extra conversation turn also uses the main model with its session context.
 
 To reduce repeated questions, set [rules for what Nod can do directly](/trust/approvals/#your-rules). Nod can change from an app tool to the same service's website when the account and requested outcome stay the same. It also reuses saved procedures and writing style. Routine drafts do not require fresh style samples, and optional offers do not require extra schedule or history reads.
 

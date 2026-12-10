@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { Progress } from '@base-ui/react/progress';
 import { NodGlyph } from './motion';
 import { desktopRuntimeAvailable } from '../lib/desktop';
 
@@ -81,16 +82,16 @@ export function SetupProgress({
           {line && <p className="setup-progress-meta">{line}</p>}
         </div>
         {error && details && (
-          <details className="setup-progress-details" open data-analytics-private>
-            <summary>Technical details</summary>
+          <details className="setup-progress-details" data-analytics-private>
+            <summary>Details</summary>
             <pre>{details}</pre>
           </details>
         )}
         {fraction !== undefined && (
-          <progress
+          <Progress.Root
             className="setup-progress-download"
             aria-label="Download progress"
-            aria-valuetext={line}
+            getAriaValueText={line ? () => line : undefined}
             max={1}
             value={fraction}
           />

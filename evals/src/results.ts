@@ -34,6 +34,7 @@ export interface AttemptResult {
   stance: 'regression' | 'gap';
   fingerprint: string;
   attempt: number;
+  effort?: import('../../src/shared/models.ts').ModelEffort;
   task: string;
   status: 'pass' | 'fail' | 'incomplete';
   blame?: Blame;
@@ -44,6 +45,7 @@ export interface AttemptResult {
   modelCalls: number;
   tokens: number;
   costUsd: number | null;
+  budgetCostUsd?: number;
   toolErrors: number;
   firstReplySeconds: number | null;
   judgeCostUsd: number | null;
@@ -85,10 +87,12 @@ export interface RunManifest {
   dirty: boolean;
   ref?: string;
   model: string;
+  backgroundModel?: string;
   effort?: import('../../src/shared/models.ts').ModelEffort;
   judge: string;
   repeat: number;
   scenarioIds?: string[];
+  shard?: { index: number; total: number; scenarioIds: string[] };
   k: number;
   provenance: Record<string, string>;
 }
@@ -109,6 +113,7 @@ export interface ScenarioSummary {
   seconds: number;
   medianSeconds: number | null;
   costUsd: number | null;
+  medianCostUsd: number | null;
 }
 
 export interface Rates {

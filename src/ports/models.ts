@@ -14,6 +14,14 @@ export type ModelCredential =
   | { type: 'cloudflare'; key: string; accountId: string; gatewayId?: string }
   | { type: 'azure'; url: string; key: string; model: string; deployment: string }
   | {
+      type: 'claude_cli';
+      accountId: string;
+      email?: string;
+      plan?: string;
+      configDir?: string;
+      checkedAt?: number;
+    }
+  | {
       type: 'oauth';
       access: string;
       refresh: string;
@@ -40,19 +48,48 @@ export class ModelWorkspaceSelectionError extends ModelAuthError {
   }
 }
 
+export type ModelCatalogFailure = {
+  path: '/models' | '/v1/models';
+  status?: number;
+  detail: string;
+};
+
+export class ModelCatalogError extends Error {
+  constructor(readonly failures: readonly ModelCatalogFailure[]) {
+    super(
+      failures
+        .map(({ path, status, detail }) => {
+          const http = status === undefined ? '' : ` (HTTP ${status})`;
+          return `${path}: Model discovery failed${http}${detail ? `: ${detail}` : '.'}`.slice(
+            0,
+            failures.length > 1 ? 950 : 2000,
+          );
+        })
+        .join('\n'),
+    );
+  }
+}
+
 export interface ModelDefinition {
   choice: ModelChoice;
   spec: Record<string, unknown>;
 }
 
 export interface ModelAccess {
+  connectionId?: string;
   provider: ModelProvider;
   method: ModelMethod;
   definition: ModelDefinition;
   effort: ModelEffort;
   textModel?: { definition: ModelDefinition; effort: ModelEffort };
   read(): Promise<ModelCredential | undefined>;
-  prepareRequest?(modelId: string, automatic: boolean): Promise<(error?: string) => Promise<void>>;
+  reserve?(
+    maximumUsd: number | null | (() => number | null),
+  ): Promise<(spentUsd: number | null) => Promise<void>>;
+  prepareRequest?(
+    modelId: string,
+    automatic: boolean,
+  ): Promise<(error?: string, status?: number) => Promise<void>>;
   needsReconnect?(credential?: ModelCredential): Promise<void>;
 }
 
@@ -61,11 +98,16 @@ export interface ModelBackend {
     provider: ModelProvider,
     credential: ModelCredential,
   ): Promise<{ credential: ModelCredential; models: ModelDefinition[] }>;
-  signIn(input: { signal: AbortSignal; hostId: string; previous?: ModelCredential }): Promise<{
-    url: string;
+  signIn(input: {
+    provider?: 'openai' | 'anthropic';
+    signal: AbortSignal;
+    hostId: string;
+    previous?: ModelCredential;
+  }): Promise<{
+    url?: string;
     state: string;
     result: Promise<ModelCredential>;
-    complete(callback: URL): void;
+    complete?(callback: URL): void;
   }>;
   catalog(
     provider: ModelProvider,

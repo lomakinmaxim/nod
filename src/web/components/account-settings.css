@@ -275,7 +275,7 @@
   font-size: 13px;
   font-weight: 400;
 }
-.settings-segmented .button[aria-pressed='true'] {
+.settings-segmented .button[data-pressed] {
   background: var(--surface);
   color: var(--foreground);
   box-shadow: var(--shadow-sm);
@@ -295,6 +295,27 @@
   gap: 12px;
   max-width: 620px;
 }
+.account-font-size {
+  margin-top: 16px;
+}
+.account-font-size-actions {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+}
+.account-font-size-stepper .button {
+  width: 32px;
+  min-height: 32px;
+  padding: 6px;
+  color: var(--foreground);
+}
+.account-font-size-stepper output {
+  min-width: 52px;
+  text-align: center;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
 .account-theme-previews > button {
   min-width: 0;
   padding: 8px;
@@ -305,10 +326,10 @@
   cursor: pointer;
   text-align: left;
 }
-.account-theme-previews > button:hover:not(:disabled) {
+.account-theme-previews > button:hover:not([data-disabled]) {
   background: var(--hover);
 }
-.account-theme-previews > button[aria-pressed='true'] {
+.account-theme-previews > button[data-pressed] {
   border-color: var(--accent);
   box-shadow: 0 0 0 1px var(--accent);
 }
@@ -657,10 +678,10 @@
   white-space: nowrap;
   cursor: pointer;
 }
-.voice-reply-options button:hover:not(:disabled) {
+.voice-reply-options button:hover:not([data-disabled]) {
   color: var(--foreground);
 }
-.voice-reply-options button[aria-pressed='true'] {
+.voice-reply-options button[data-pressed] {
   color: var(--accent);
   background: var(--surface);
   box-shadow: var(--shadow-sm);

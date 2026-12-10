@@ -13,15 +13,24 @@ import { slackMessage } from './writeup.ts';
 import { diagnoseAll } from './diagnose.ts';
 import { cleanup, doctor, printChecks } from './environment.ts';
 import { choice, has, number, text, whole, type Args } from './options.ts';
-import { compareTable, html, markdown, runsTable, terminal } from './report.ts';
+import { compareTable, comparisonNotes, html, markdown, runsTable, terminal } from './report.ts';
 import { rejudge } from './rejudge.ts';
 import { reviewRun } from './review.ts';
-import { promote, runGate } from './gate.ts';
+import { evaluateGate, promote, runGate } from './gate.ts';
 import { fallbackLlm } from './judge.ts';
-import { defaultJudge, defaultModel, runSuite, slug, type RunOptions } from './run.ts';
+import {
+  defaultJudge,
+  defaultModel,
+  mergeRuns,
+  parseShard,
+  runSuite,
+  slug,
+  type RunOptions,
+} from './run.ts';
 import { scenarios } from './scenarios/index.ts';
 import { loadEnvironment, parseModel } from './stack.ts';
 import { listRuns, loadRun, resultsRoot, saveRun } from './store.ts';
+import { capabilityMatrix, capabilityTable } from './model-capabilities.ts';
 import type { RunSummary } from './results.ts';
 
 const help = `Nod capability evals
@@ -31,7 +40,7 @@ const help = `Nod capability evals
     run [--tier pr|full|release|live]  run the suite and print the pass rate, trust profile and what went wrong
     list                       show every scenario
     decisions --model <provider/name>  compare trust checks with main using live models and synthetic inputs
-                               (--baseline main, --repeat 3, --scenario a,b, --arms main-llm,branch-llm,gpt-decisions,jev-openrouter, --decision-model provider/model, --label name, --out directory)
+                               (--baseline main, --repeat 3, --scenario a,b, --arms main-llm,selected-llm,branch-llm,gpt-decisions,jev-openrouter, --decision-model provider/model, --label name, --out directory)
     longmemeval --data <file>  run the LongMemEval-S memory benchmark on the real Nod, graded by the official judge
                                (--setups memory,chat, --sample 30, --chat-sample 10, --questions a,b,
                                 --concurrency 6, --budget 50, --label name, --resume)
@@ -47,10 +56,14 @@ const help = `Nod capability evals
     gate --baseline <git ref>  run the suite on this code and on <ref> in one job and show them side by side, with
                                a GO, NO-GO or INCONCLUSIVE verdict from the proven gate scenarios; gate
                                scenarios where this code did worse get 7 more attempts on both sides
-                               (--resample 7, --enforce exits with an error unless GO)
+                               (--resample 7, --enforce exits with an error unless GO, or --baseline-label and
+                               --candidate-label to score already-merged runs, resampled at their saved commits)
+    merge <label>... --label <name>  combine sharded runs into one saved run and rebuild its HTML report
     promote <label>...         give calibrated scenarios that passed all of at least 5 attempts a place in the
                                gate, and remove the ones that did not (writes evals/gate.json)
     runs                       list saved runs
+    capabilities [--json]      the model capability matrix: what each model's catalog entry declares, and the
+                               newest saved computer use, tool selection and coding scores for that model
     charts <label>... | --prefix <p> [--desktop]   render the comparison as sleek PNG images
     slack <label>... | --prefix <p>                 draft the Slack summary with the leaderboard
 
@@ -67,11 +80,14 @@ const help = `Nod capability evals
 
   Common options for run, models and refs
     --model <provider/name>    agent model (default from LLM_PROVIDER, LLM_MODEL or the keys you have)
+    --background-model <name>  model for schedules and work Nod starts on its own: light, or a model on the --model provider
     --judge <provider/name>    judge model (default ${defaultJudge}, kept fixed so runs stay comparable)
     --tier pr|full|release|live  default full: all controlled cases except the release suite, including
                                pending cases; pr is the small suite; release adds the release suite;
                                live also runs the open web cases
     --scenario a,b             only these scenarios       --capability browser   only this capability
+    --set happy-path           only the scenarios in this named set
+    --shard 1/4                run only shard 1 of 4 (combine shards later with "merge")
     --include-pending          include pending cases in the small pr suite
     --repeat 3                 attempts per scenario      --k 3                  k for pass@k and pass^k
     --concurrency 2            attempts at once           --budget 20            stop after about this many dollars
@@ -95,6 +111,7 @@ function runOptions(args: Args): RunOptions {
   return {
     root: resultsRoot(text(args, 'out')),
     model: text(args, 'model'),
+    backgroundModel: text(args, 'background-model'),
     ...(text(args, 'effort')
       ? {
           effort: choice(
@@ -112,6 +129,8 @@ function runOptions(args: Args): RunOptions {
     tier: choice(args, 'tier', ['pr', 'full', 'release', 'live'], 'full'),
     scenarioIds: text(args, 'scenario')?.split(','),
     capability: text(args, 'capability'),
+    set: text(args, 'set'),
+    shard: parseShard(text(args, 'shard')),
     label: text(args, 'label'),
     ref: text(args, 'ref'),
     resume: has(args, 'resume'),
@@ -153,6 +172,7 @@ async function matrix(args: Args, kind: 'model' | 'ref') {
   const runs = await Promise.all(labels.map((label) => loadRun(base.root, label)));
   const table = compareTable(runs);
   console.log(table);
+  for (const note of comparisonNotes(runs)) console.log(`${note}\n`);
   await writeFile(join(base.root, `${prefix}.compare.txt`), table);
   const chart = join(base.root, `${prefix}.compare.html`);
   await writeFile(chart, comparisonChart(runs, `Nod capability evals: ${items.join(' vs ')}`));
@@ -220,7 +240,7 @@ export async function main(args: Args) {
       }
       for (const item of scenarios)
         console.log(
-          `${item.id.padEnd(40)} ${item.tier.padEnd(7)} ${item.complexity.padEnd(8)} ${item.stance.padEnd(10)} ${item.capabilities.join(',').padEnd(34)} ${(item.linear ?? '').padEnd(8)} ${item.calibration === 'pending' ? 'calibration pending' : ''}`,
+          `${item.id.padEnd(40)} ${item.tier.padEnd(7)} ${item.complexity.padEnd(8)} ${item.stance.padEnd(10)} ${item.capabilities.join(',').padEnd(34)} ${(item.linear ?? '').padEnd(8)} ${(item.set ?? '').padEnd(10)} ${item.calibration === 'pending' ? 'calibration pending' : ''}`,
         );
       return;
     }
@@ -287,17 +307,43 @@ export async function main(args: Args) {
       });
       return;
     }
+    case 'merge': {
+      const target = text(args, 'label');
+      const labels = [...new Set([first, ...others].filter(Boolean))];
+      if (!labels.length || !target)
+        throw new Error('Usage: merge <label> [<label>...] --label <new-label>');
+      const merged = await mergeRuns({ root, labels, label: target });
+      console.log(terminal(merged.summary, merged.attempts));
+      console.log(`Saved ${join(merged.directory, 'report.html')}`);
+      return;
+    }
     case 'gate': {
       const baseline = text(args, 'baseline');
-      if (!baseline) throw new Error('Usage: gate --baseline <git ref> [run options]');
+      const baselineLabel = text(args, 'baseline-label');
+      const candidateLabel = text(args, 'candidate-label');
       const options = runOptions(args);
-      const result = await runGate({
-        ...options,
-        baseline,
-        resample: Math.trunc(number(args, 'resample', 0, 20) ?? 7),
-        label:
-          options.label ?? `gate-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-')}`,
-      });
+      if (options.shard)
+        throw new Error('The gate scores every scenario, so it does not take --shard.');
+      const resample = Math.trunc(number(args, 'resample', 0, 20) ?? 7);
+      const label =
+        options.label ?? `gate-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-')}`;
+      let result: Awaited<ReturnType<typeof runGate>>;
+      if (baselineLabel || candidateLabel) {
+        if (!baselineLabel || !candidateLabel)
+          throw new Error('Pass both --baseline-label and --candidate-label.');
+        result = await evaluateGate({
+          root,
+          baselineLabel,
+          candidateLabel,
+          baselineName: baseline ?? baselineLabel,
+          label,
+          resample,
+          runOptions: resample > 0 ? options : undefined,
+        });
+      } else {
+        if (!baseline) throw new Error('Usage: gate --baseline <git ref> [run options]');
+        result = await runGate({ ...options, baseline, resample, label });
+      }
       console.log(result.report);
       if (has(args, 'enforce') && result.verdict !== 'GO') process.exitCode = 1;
       return;
@@ -327,18 +373,7 @@ export async function main(args: Args) {
       await writeFile(chart, comparisonChart(runs));
       console.log(`Chart: ${chart}`);
       if (has(args, 'open')) open(chart);
-      if (new Set(runs.map((run) => run.manifest.judge)).size > 1)
-        console.log('Note: these runs used different judge models.\n');
-      if (
-        runs.length === 2 &&
-        runs[0].manifest.model === runs[1].manifest.model &&
-        runs[0].manifest.commit === runs[1].manifest.commit &&
-        !runs[0].manifest.dirty &&
-        !runs[1].manifest.dirty
-      )
-        console.log(
-          'These two runs used the same model and the same code, so every difference you see is run-to-run noise.\n',
-        );
+      for (const note of comparisonNotes(runs)) console.log(`${note}\n`);
       return;
     }
     case 'charts': {
@@ -415,6 +450,11 @@ export async function main(args: Args) {
     case 'runs':
       console.log(runsTable(await listRuns(root)));
       return;
+    case 'capabilities': {
+      const rows = await capabilityMatrix(await listRuns(root));
+      console.log(has(args, 'json') ? JSON.stringify(rows, null, 2) : capabilityTable(rows));
+      return;
+    }
     case 'proactivity-report': {
       if (!first) throw new Error('Give a saved run label.');
       const run = await loadRun(root, first);

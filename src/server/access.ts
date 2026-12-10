@@ -5,7 +5,7 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 
 const token = /^[A-Za-z0-9_-]{43}$/;
 
-async function localKey(dataRoot: string, name: 'access-key' | 'credential-request-key') {
+async function localKey(dataRoot: string, name: 'access-key' | 'trace-key') {
   const path = join(dataRoot, name);
   if (!token.test(await readFile(path, 'utf8').catch(() => ''))) {
     await mkdir(dataRoot, { recursive: true, mode: 0o700 });
@@ -25,8 +25,7 @@ async function localKey(dataRoot: string, name: 'access-key' | 'credential-reque
 }
 
 export const accessKey = (dataRoot: string) => localKey(dataRoot, 'access-key');
-export const credentialRequestKey = (dataRoot: string) =>
-  localKey(dataRoot, 'credential-request-key');
+export const traceKey = (dataRoot: string) => localKey(dataRoot, 'trace-key');
 
 export const accessCookie = (port: number) => `nod-access-${port}`;
 
@@ -37,12 +36,24 @@ export function registerLocalAccess(
 ) {
   const desktop = access.desktop === true;
   const origin = access.origin ? new URL(access.origin) : undefined;
+  const loopbackOrigin =
+    !desktop &&
+    origin?.protocol === 'http:' &&
+    ['localhost', '127.0.0.1', '[::1]'].includes(origin.hostname);
   const hosts = new Set(
     desktop
       ? [`127.0.0.1:${port}`]
-      : origin
-        ? [origin.host]
-        : [`localhost:${port}`, `127.0.0.1:${port}`, `[::1]:${port}`],
+      : loopbackOrigin
+        ? ['localhost', '127.0.0.1', '[::1]'].map((name) => {
+            const url = new URL(origin.origin);
+            url.hostname = name;
+            return url.host;
+          })
+        : origin
+          ? [origin.host]
+          : ['localhost', '127.0.0.1', '[::1]'].map(
+              (name) => new URL(`http://${name}:${port}`).host,
+            ),
   );
   const expected = Buffer.from(access.key);
   const cookie = accessCookie(port);
@@ -66,6 +77,7 @@ export function registerLocalAccess(
     '/memory',
     '/usage',
     '/vault',
+    '/artifacts',
     '/trust',
     '/apps',
     '/onboarding',
@@ -103,7 +115,7 @@ export function registerLocalAccess(
         return reply.code(403).send({ error: 'Invalid origin.' });
       }
       if (
-        (origin
+        (origin && !loopbackOrigin
           ? request.headers.origin !== origin.origin
           : requested.protocol !== 'http:' ||
             request.headers.origin !== requested.origin ||
@@ -114,7 +126,7 @@ export function registerLocalAccess(
     }
     const pageNavigation =
       request.method === 'GET' &&
-      (pages.has(path) || /^\/(vault|credentials|payments)\/[A-Za-z0-9_-]+\/?$/.test(path)) &&
+      (pages.has(path) || /^\/payments\/[A-Za-z0-9_-]+\/?$/.test(path)) &&
       request.headers['sec-fetch-mode'] === 'navigate' &&
       request.headers['sec-fetch-dest'] === 'document';
     const state = new URLSearchParams(request.url.split('?')[1]).getAll('state');

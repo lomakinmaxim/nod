@@ -11,12 +11,13 @@ import {
   area,
   areaEntries,
   find,
-  fold,
+  foldQuote,
   freeSlug,
   id,
   indexLayout,
   isEmpty,
   line,
+  lines,
   locate,
   maxBytes,
   open,
@@ -25,6 +26,7 @@ import {
   pathOf,
   render,
   same,
+  sameKey,
   slug,
   slugFor,
   unsafe,
@@ -39,14 +41,14 @@ const nilId = '00000000-0000-0000-0000-000000000000';
 const flat = (value: string) => value.replace(/\s+/g, ' ').trim();
 const findInput = z.object({ query: z.string().trim().min(1), area: area.optional() }).strict();
 const readInput = z.object({ path: z.union([area, path]) }).strict();
-const noteInput = z.object({ area, text: line(), expires: z.iso.date().optional() }).strict();
+const noteInput = z.object({ area, text: lines(), expires: z.iso.date().optional() }).strict();
 const importInput = z
   .object({ notes: z.array(z.object({ area, text: z.string() }).strict()) })
   .strict();
-const restateInput = z.array(z.object({ area, slug, text: line() }).strict()).min(1);
+const restateInput = z.array(z.object({ area, slug, text: lines() }).strict()).min(1);
 const changeInput = z
   .object({
-    text: line().optional(),
+    text: lines().optional(),
     expires: z.iso.date().nullable().optional(),
     confirm: z.literal(true).optional(),
   })
@@ -83,24 +85,44 @@ export async function importMemoryFile(store: PrivateObjectStore, directory: str
 export function createMemoryService(options: {
   pool: Pick<Pool, 'query'>;
   ownerId: string;
-  store: PrivateObjectStore;
+  store: PrivateObjectStore & { forClient?(client: Pick<Pool, 'query'>): PrivateObjectStore };
   analytics?: CaptureAnalytics;
 }) {
-  async function load() {
-    const object = await options.store.read(key, maxBytes);
-    return { tree: parse(object?.bytes), bytes: object?.bytes, version: object?.version ?? null };
+  const storeFor = (client?: Pick<Pool, 'query'>) =>
+    client && options.store.forClient ? options.store.forClient(client) : options.store;
+  let cached: { version: string; bytes: Uint8Array; tree: Tree } | undefined;
+
+  async function load(client?: Pick<Pool, 'query'>, mutable = false) {
+    const object = await storeFor(client).read(key, maxBytes);
+    if (!object) {
+      if (!client) cached = undefined;
+      return { tree: parse(undefined), bytes: undefined, version: null };
+    }
+    if (!client && !mutable && cached && cached.version === object.version)
+      return { tree: cached.tree, bytes: cached.bytes, version: cached.version };
+    const tree = parse(object.bytes);
+    if (!client && !mutable) cached = { version: object.version, bytes: object.bytes, tree };
+    return { tree, bytes: object.bytes, version: object.version };
   }
 
-  async function edit<T>(change: (tree: Tree) => T, { allowDisabled = false } = {}): Promise<T> {
+  async function edit<T>(
+    change: (tree: Tree) => T,
+    {
+      allowDisabled = false,
+      client,
+    }: { allowDisabled?: boolean; client?: Pick<Pool, 'query'> } = {},
+  ): Promise<T> {
+    const activeStore = storeFor(client);
     for (let attempt = 0; ; attempt++) {
-      const current = await load();
+      const current = await load(client, true);
       if (!current.tree.enabled && !allowDisabled) throw new Error('Memory is turned off.');
       const result = change(current.tree);
       const bytes = render(current.tree);
       if (current.bytes ? Buffer.from(current.bytes).equals(bytes) : isEmpty(current.tree))
         return result;
       try {
-        await options.store.write(key, bytes, { expectedVersion: current.version });
+        await activeStore.write(key, bytes, { expectedVersion: current.version });
+        cached = undefined;
         return result;
       } catch (error) {
         if (!(error instanceof ObjectStoreConflict) || attempt === 2) throw error;
@@ -114,13 +136,13 @@ export function createMemoryService(options: {
       ...(tree.enabled ? [] : ['savingEnabled: false']),
       ...(tree.sensitive ? ['sensitiveTopics: allowed'] : []),
       ...Object.entries(indexLayout(tree, { tentative: true })).flatMap(([area, rows]) =>
-        rows.map((row) => `${area}/${row}`),
+        rows.map((row) => `${area}/${row}`.replaceAll('\n', '\n  ')),
       ),
     ].join('\n');
   }
 
-  async function watermark() {
-    const { rows } = await options.pool.query(
+  async function watermark(client: Pick<Pool, 'query'> = options.pool) {
+    const { rows } = await client.query(
       `SELECT to_char(now() AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS now`,
     );
     return `${rows[0].now}/${nilId}`;
@@ -129,8 +151,9 @@ export function createMemoryService(options: {
   async function currentSource(
     provenance: { sourceMessageId: string | null; turnId: string },
     quote: string,
+    client: Pick<Pool, 'query'> = options.pool,
   ) {
-    const source = await options.pool.query(
+    const source = await client.query(
       "SELECT text FROM messages WHERE id=$1 AND owner_id=$2 AND role='user' AND turn_id=$3",
       [id.parse(provenance.sourceMessageId), options.ownerId, id.parse(provenance.turnId)],
     );
@@ -138,10 +161,10 @@ export function createMemoryService(options: {
       throw new Error('The complete current owned user message is required.');
   }
 
-  async function control(raw: unknown) {
+  async function control(raw: unknown, client?: Pick<Pool, 'query'>) {
     const input = controlInput.parse(raw);
     const capture = snapshotAnalytics(options.analytics);
-    const mark = await watermark();
+    const mark = await watermark(client);
     const result = await edit(
       (tree) => {
         const before = { enabled: tree.enabled };
@@ -158,7 +181,7 @@ export function createMemoryService(options: {
         tree.retries = 0;
         return { before, after: { enabled: tree.enabled }, cleared: input.clear };
       },
-      { allowDisabled: true },
+      { allowDisabled: true, client },
     );
     captureSettingChanges(capture, 'agent', result.before, result.after, {
       enabled: 'memory_enabled',
@@ -170,7 +193,7 @@ export function createMemoryService(options: {
     return (locate(tree, target) ?? tree.archive.find((item) => pathOf(item) === target))?.text;
   }
 
-  async function forget(raw: unknown, expected?: string) {
+  async function forget(raw: unknown, expected?: string, client?: Pick<Pool, 'query'>) {
     const target = path.parse(raw);
     return edit(
       (tree) => {
@@ -190,7 +213,7 @@ export function createMemoryService(options: {
         tree.entries = tree.entries.filter((item) => item !== entry);
         return { ok: true };
       },
-      { allowDisabled: true },
+      { allowDisabled: true, client },
     );
   }
 
@@ -230,7 +253,7 @@ export function createMemoryService(options: {
 
   async function adopt(notes: Array<{ area: Area; text: string }>) {
     const valid = notes.flatMap((note) => {
-      const text = line().safeParse(note.text);
+      const text = lines().safeParse(note.text);
       return text.success && !unsafe(text.data)
         ? [{ area: area.parse(note.area), text: text.data }]
         : [];
@@ -238,14 +261,21 @@ export function createMemoryService(options: {
     return owned((tree, now) => {
       let added = 0;
       let confirmed = 0;
+      const known = new Map<string, Entry>();
+      for (const entry of tree.entries) {
+        const text = sameKey(entry.text);
+        if (text && !known.has(`${entry.area}\n${text}`))
+          known.set(`${entry.area}\n${text}`, entry);
+      }
       for (const note of valid) {
-        const match = areaEntries(tree, note.area).find((entry) => same(entry.text, note.text));
+        const text = sameKey(note.text);
+        const match = text ? known.get(`${note.area}\n${text}`) : undefined;
         if (match?.origin === 'inferred') {
           Object.assign(match, { origin: 'stated', updated: now, edited: now });
           confirmed++;
         }
         if (match) continue;
-        tree.entries.push({
+        const entry: Entry = {
           area: note.area,
           slug: slugFor(tree, note.area, note.text),
           text: note.text,
@@ -253,7 +283,9 @@ export function createMemoryService(options: {
           updated: now,
           edited: now,
           sources: [],
-        });
+        };
+        tree.entries.push(entry);
+        if (text) known.set(`${note.area}\n${text}`, entry);
         added++;
       }
       return {
@@ -496,12 +528,16 @@ export function createMemoryService(options: {
           const source = found.get(id) ?? { id, text: null, at: null, channel: null };
           return {
             ...source,
-            text: quote && source.text && fold(source.text).includes(fold(quote)) ? quote : null,
+            text:
+              quote && source.text && foldQuote(source.text).includes(foldQuote(quote))
+                ? quote
+                : null,
           };
         }),
       };
     },
-    note: async (raw: unknown) => noteText((await load()).tree, path.parse(raw)),
+    note: async (raw: unknown, client?: Pick<Pool, 'query'>) =>
+      noteText((await load(client)).tree, path.parse(raw)),
   };
 }
 

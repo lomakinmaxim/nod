@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type RefObject } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type RefObject } from 'react';
 import type { Connection } from '../../shared/contracts';
 import { errorMessage } from '../lib/api';
 import { connectionIdentity, connectionIssue } from '../lib/secondary-pages';
@@ -6,13 +6,24 @@ import {
   CircleAlert,
   CircleCheck,
   LoaderCircle,
+  Pencil,
   Plus,
   RefreshCw,
   Unlink,
   UserRound,
 } from './icons';
 import { ServiceLogo } from './service-logo';
-import { Button, Dialog, DialogContent, DialogDescription, DialogTitle, Notice } from './ui';
+import {
+  AlertDialog,
+  Button,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
+  Field,
+  Input,
+  Notice,
+} from './ui';
 
 function accountLabel(account: Connection) {
   const identity = connectionIdentity(account);
@@ -31,6 +42,7 @@ export function AppAccountManager({
   onClose,
   onConnect,
   onDisconnect,
+  onRename,
   onRestoreFocus,
   onKeyboard,
 }: {
@@ -43,6 +55,7 @@ export function AppAccountManager({
   onClose(): void;
   onConnect(account: Connection, addAccount: boolean): void;
   onDisconnect(account: Connection): Promise<void>;
+  onRename?(service: string, name: string): Promise<void>;
   onRestoreFocus(): void;
   onKeyboard?(): void;
 }) {
@@ -51,9 +64,17 @@ export function AppAccountManager({
   const accountTrigger = useRef<HTMLButtonElement | null>(null);
   const keepAccount = useRef<HTMLButtonElement>(null);
   const removing = useRef(false);
+  const renameButton = useRef<HTMLButtonElement>(null);
+  const renameInput = useRef<HTMLInputElement>(null);
+  const restoreRenameFocus = useRef(false);
   const [selected, setSelected] = useState<Connection>();
   const [disconnecting, setDisconnecting] = useState(false);
   const [disconnectError, setDisconnectError] = useState('');
+  const [nameDraft, setNameDraft] = useState<string>();
+  const [savingName, setSavingName] = useState(false);
+  const [renameError, setRenameError] = useState('');
+  const editingName = nameDraft !== undefined;
+  const name = nameDraft?.trim();
   const addAccount =
     group?.accounts.find(
       (account) => account.slug === group.service.slug && account.status !== 'not_configured',
@@ -61,21 +82,60 @@ export function AppAccountManager({
     (group?.service.direct ? group.service : undefined) ??
     group?.accounts.find((account) => account.status !== 'not_configured') ??
     group?.service;
+  const showAddAccount = !addAccount?.browserUrl && !addAccount?.savedLogin;
 
   useEffect(() => {
     setSelected(undefined);
     setDisconnectError('');
+    setNameDraft(undefined);
+    setRenameError('');
     accountTrigger.current = null;
   }, [group?.key]);
 
-  function restoreAccountFocus() {
+  useEffect(() => {
+    if (!editingName && restoreRenameFocus.current) {
+      restoreRenameFocus.current = false;
+      renameButton.current?.focus({ preventScroll: true });
+    }
+  }, [editingName]);
+
+  useEffect(() => {
+    if (renameError && !savingName) renameInput.current?.focus({ preventScroll: true });
+  }, [renameError, savingName]);
+
+  function finishRenaming() {
+    restoreRenameFocus.current = true;
+    setNameDraft(undefined);
+    setRenameError('');
+  }
+
+  async function saveName(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!group || !onRename || busy || savingName || !name || name === group.service.name) return;
+    setSavingName(true);
+    setRenameError('');
+    try {
+      await onRename(group.service.slug, name);
+      finishRenaming();
+    } catch (cause) {
+      setRenameError(errorMessage(cause));
+    } finally {
+      setSavingName(false);
+    }
+  }
+
+  function accountFocusTarget() {
     const id = accountTrigger.current?.dataset.disconnectAccount;
     const previous = Array.from(
       title.current
         ?.closest('[role="dialog"]')
         ?.querySelectorAll<HTMLButtonElement>('[data-disconnect-account]') ?? [],
     ).find((button) => button.dataset.disconnectAccount === id);
-    const target = previous ?? title.current;
+    return previous ?? title.current;
+  }
+
+  function restoreAccountFocus() {
+    const target = accountFocusTarget();
     if (target?.isConnected) target.focus({ preventScroll: true });
     else onRestoreFocus();
   }
@@ -100,24 +160,26 @@ export function AppAccountManager({
     <>
       <Dialog
         open={Boolean(group?.accounts.length) && !suspended && !selected}
-        onOpenChange={(open) => {
-          if (!open && !selected) onClose();
+        onOpenChange={(open, details) => {
+          if (!open && details.reason === 'escape-key' && editingName) {
+            details.cancel();
+            if (!savingName) finishRenaming();
+            return;
+          }
+          if (!open && !selected && !savingName) onClose();
+        }}
+        onOpenChangeComplete={(open) => {
+          if (!open && !suspended && !selected) onRestoreFocus();
         }}
       >
         <DialogContent
           className="app-manage-dialog"
-          aria-describedby={undefined}
+          aria-busy={savingName || undefined}
           onKeyDownCapture={(event) => {
             if (event.key !== 'Escape') onKeyboard?.();
           }}
-          onOpenAutoFocus={(event) => {
-            event.preventDefault();
-            restoreAccountFocus();
-          }}
-          onCloseAutoFocus={(event) => {
-            event.preventDefault();
-            if (!suspended && !selected) onRestoreFocus();
-          }}
+          initialFocus={accountFocusTarget}
+          finalFocus={false}
         >
           <div className="dialog-heading app-manage-heading">
             {group && <ServiceLogo {...group.service} size={28} />}
@@ -165,7 +227,7 @@ export function AppAccountManager({
                         className="account-reconnect"
                         aria-label={`Reconnect ${label} to ${account.name}`}
                         title={`Reconnect ${label}`}
-                        disabled={busy}
+                        disabled={busy || editingName}
                         onClick={() => onConnect(account, false)}
                       >
                         <RefreshCw size={16} aria-hidden="true" />
@@ -178,7 +240,7 @@ export function AppAccountManager({
                       data-disconnect-account={account.connectionId}
                       aria-label={`Disconnect ${label} from ${account.name}`}
                       title={`Disconnect ${label}`}
-                      disabled={busy}
+                      disabled={busy || editingName}
                       onClick={(event) => {
                         accountTrigger.current = event.currentTarget;
                         setDisconnectError('');
@@ -192,28 +254,82 @@ export function AppAccountManager({
               );
             })}
           </div>
-          {!addAccount?.browserUrl && !addAccount?.savedLogin && (
+          {editingName && (
+            <form className="app-rename-form" onSubmit={(event) => void saveName(event)}>
+              <Field label="App name">
+                <Input
+                  ref={renameInput}
+                  autoFocus
+                  value={nameDraft}
+                  required
+                  maxLength={80}
+                  readOnly={savingName}
+                  data-analytics-private
+                  onFocus={(event) => event.currentTarget.select()}
+                  onChange={(event) => setNameDraft(event.target.value)}
+                />
+              </Field>
+              {renameError && (
+                <div data-analytics-private>
+                  <Notice>{renameError}</Notice>
+                </div>
+              )}
+              <div className="dialog-actions">
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={savingName}
+                  onClick={finishRenaming}
+                >
+                  Cancel
+                </Button>
+                <Button
+                  type="submit"
+                  disabled={busy || savingName || !name || name === group?.service.name}
+                >
+                  {savingName ? 'Saving…' : 'Save'}
+                </Button>
+              </div>
+            </form>
+          )}
+          {!editingName && (onRename || showAddAccount) && (
             <div className="dialog-actions app-manage-actions">
-              <Button
-                data-add-account
-                disabled={busy || addAccount?.status === 'not_configured'}
-                onClick={() => addAccount && onConnect(addAccount, true)}
-              >
-                {busy ? (
-                  <LoaderCircle size={16} className="spin" aria-hidden="true" />
-                ) : (
-                  <Plus size={16} aria-hidden="true" />
-                )}
-                Add account
-              </Button>
+              {onRename && group && (
+                <Button
+                  ref={renameButton}
+                  variant="outline"
+                  disabled={busy}
+                  onClick={() => setNameDraft(group.service.name)}
+                >
+                  <Pencil size={16} aria-hidden="true" />
+                  Rename
+                </Button>
+              )}
+              {showAddAccount && (
+                <Button
+                  data-add-account
+                  disabled={busy || addAccount?.status === 'not_configured'}
+                  onClick={() => addAccount && onConnect(addAccount, true)}
+                >
+                  {busy ? (
+                    <LoaderCircle size={16} className="spin" aria-hidden="true" />
+                  ) : (
+                    <Plus size={16} aria-hidden="true" />
+                  )}
+                  Add account
+                </Button>
+              )}
             </div>
           )}
         </DialogContent>
       </Dialog>
-      <Dialog
+      <AlertDialog
         open={Boolean(selected)}
         onOpenChange={(open) => {
           if (!open && !disconnecting) setSelected(undefined);
+        }}
+        onOpenChangeComplete={(open) => {
+          if (!open) restoreAccountFocus();
         }}
       >
         <DialogContent
@@ -222,16 +338,13 @@ export function AppAccountManager({
           onKeyDownCapture={(event) => {
             if (event.key !== 'Escape') onKeyboard?.();
           }}
-          onOpenAutoFocus={(event) => {
-            event.preventDefault();
-            keepAccount.current?.focus({ preventScroll: true });
-          }}
-          onCloseAutoFocus={(event) => {
-            event.preventDefault();
-            restoreAccountFocus();
-          }}
+          initialFocus={keepAccount}
+          finalFocus={false}
         >
-          <DialogTitle>Disconnect from {selected?.name.replace(/\s+MCP$/i, '')}?</DialogTitle>
+          <DialogTitle>
+            Disconnect from{' '}
+            {selected?.canRename ? selected.name : selected?.name.replace(/\s+MCP$/i, '')}?
+          </DialogTitle>
           <DialogDescription data-analytics-private>
             {selected && accountLabel(selected)}
             <span>Nod will lose access to this account. You can connect it again later.</span>
@@ -260,7 +373,7 @@ export function AppAccountManager({
             </Button>
           </div>
         </DialogContent>
-      </Dialog>
+      </AlertDialog>
     </>
   );
 }

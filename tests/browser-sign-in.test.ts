@@ -1,410 +1,736 @@
+import { createBrowserWorkerFixture as harness } from './browser-fixture.ts';
+import { existingDaemonCommand } from '../src/providers/agent-browser/screens.ts';
+import { openDevtools } from '../src/providers/agent-browser/devtools.ts';
+import { createServer as createHttpServer } from 'node:http';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { BrowserActionError, type BrowserAction } from '../src/ports/computer.ts';
+import { createAgentBrowserComputer } from '../src/providers/agent-browser/index.ts';
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
 import test from 'node:test';
-import pg from 'pg';
-import type { BrowserConnectionRequest } from '../src/ports/agent.ts';
 import type { Computer } from '../src/ports/computer.ts';
-import { createBrowserConnections } from '../src/server/browser-connections.ts';
-import { createAnalytics } from '../src/server/analytics.ts';
-import type { ProductAnalytics } from '../src/ports/analytics.ts';
+
+function deferred<T = void>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
 
 test(
-  'browser profiles require an explicit observed sign-in outcome and retain owner and turn fences',
-  { skip: !process.env.TEST_DATABASE_URL },
+  'reloading a page reached by a form POST does not resubmit it',
+  { timeout: 60_000 },
   async () => {
-    const schema = `browser_connections_${randomUUID().replaceAll('-', '')}`;
-    const admin = new pg.Pool({ connectionString: process.env.TEST_DATABASE_URL });
-    await admin.query(`CREATE SCHEMA ${schema}`);
-    const pool = new pg.Pool({
-      connectionString: process.env.TEST_DATABASE_URL,
-      options: `-c search_path=${schema}`,
+    let posts = 0;
+    const server = createHttpServer((request, response) => {
+      response.setHeader('content-type', 'text/html');
+      if (request.method === 'POST') {
+        posts += 1;
+        response.end(`<title>Done</title><p>count ${posts}</p>`);
+        return;
+      }
+      response.end('<form method="post" action="/submit"><button id="go">Go</button></form>');
     });
-    let location = 'https://example.test/login';
-    const page = (path = '/account') => {
-      location = `https://example.test${path}`;
-    };
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const directory = await mkdtemp(join(tmpdir(), 'nod-reload-'));
+    const computer = createAgentBrowserComputer({
+      dataRoot: directory,
+      browserExecutable: process.env.NOD_TEST_BROWSER_EXECUTABLE,
+      privateNetwork: true,
+      headless: true,
+    });
     try {
-      await pool.query(
-        'CREATE TABLE threads (id uuid PRIMARY KEY,owner_id text,status text,archived_at timestamptz)',
-      );
-      await pool.query(
-        'CREATE TABLE turns (id uuid PRIMARY KEY,owner_id text,thread_id uuid,status text,background boolean NOT NULL DEFAULT false,created_at timestamptz NOT NULL DEFAULT clock_timestamp(),session_id uuid GENERATED ALWAYS AS (CASE WHEN background THEN id ELSE thread_id END) STORED)',
-      );
-      const first = { threadId: randomUUID(), turnId: randomUUID() };
-      const second = { threadId: randomUUID(), turnId: randomUUID() };
-      for (const turn of [first, second]) {
-        await pool.query("INSERT INTO threads(id,owner_id,status) VALUES($1,'owner-a','running')", [
-          turn.threadId,
-        ]);
-        await pool.query(
-          "INSERT INTO turns(id,owner_id,thread_id,status) VALUES($1,'owner-a',$2,'running')",
-          [turn.turnId, turn.threadId],
-        );
-      }
-      let cancelTurnId: string | undefined;
-      let changeOrigin = false;
-      let held = false;
-      let retainedHold = false;
-      const bindings: string[] = [];
-      const removed: string[] = [];
-      const computer = {
-        async bindProfile(_threadId: string, profileId: string) {
-          if (held) throw Object.assign(new Error('Synthetic held profile'), { statusCode: 423 });
-          bindings.push(profileId);
-        },
-        async act() {
-          return { url: location, text: 'Synthetic page with a password field' };
-        },
-        async currentPage() {
-          if (cancelTurnId)
-            await pool.query("UPDATE turns SET status='cancelled' WHERE id=$1", [cancelTurnId]);
-          if (changeOrigin) location = 'https://other.test/account';
-          return { origin: new URL(location).origin, url: location };
-        },
-        async hold(_id: string, value: boolean) {
-          retainedHold = value;
-        },
-        async close() {},
-        async deleteProfile(profileId: string) {
-          if (retainedHold)
-            throw Object.assign(new Error('Synthetic retained browser hold'), { statusCode: 423 });
-          removed.push(profileId);
-        },
-      } as unknown as Computer;
-      const service = await createBrowserConnections(pool, { ownerId: 'owner-a', computer });
-      const opened = await service.request(
-        { action: 'connect', url: 'https://example.test/login' },
-        first,
-      );
-      assert.equal(opened.status, 'profile_opened');
-      assert.ok('connectionId' in opened);
-      const connectionId = opened.connectionId;
-      assert.deepEqual(
-        await service.target({ action: 'use', url: 'https://example.test/login', connectionId }),
-        {
-          origin: 'https://example.test',
-          account: 'example.test',
-          kind: 'session',
-          itemId: connectionId,
-        },
-      );
-      assert.equal(
-        (
-          await service.request(
-            { action: 'use', url: 'https://example.test/login', connectionId },
-            first,
-          )
-        ).status,
-        'session_opened',
-      );
-      assert.equal((await service.list())[0].browserState, 'pending');
-      const save = {
-        action: 'save' as const,
-        url: 'https://example.test/login',
-        connectionId,
-        signedIn: true as const,
-      };
-      for (const state of ['pending', 'needs_sign_in']) {
-        page();
-        await pool.query('UPDATE browser_connections SET state=$2,checked_at=NULL WHERE id=$1', [
-          connectionId,
-          state,
-        ]);
-        const opened = await service.request(
-          { action: 'use', url: 'https://example.test/account', connectionId },
-          first,
-        );
-        assert.equal(opened.status, 'session_opened');
-        for (const signedIn of [undefined, false]) {
-          const unconfirmed = {
-            action: 'save',
-            url: 'https://example.test/account',
-            connectionId,
-            ...(signedIn === undefined ? {} : { signedIn }),
-          } as BrowserConnectionRequest;
-          assert.equal((await service.request(unconfirmed, first)).status, 'rejected');
-        }
-        const stored = (await service.list())[0];
-        assert.equal(stored.browserState, state);
-        assert.equal(stored.status, 'disconnected');
-        assert.equal(stored.checkedAt, undefined);
-      }
-      page('/login');
-      changeOrigin = true;
-      assert.equal((await service.request(save, first)).status, 'needs_sign_in');
-      assert.equal((await service.list())[0].browserState, 'needs_sign_in');
-      changeOrigin = false;
-      page('/login');
-      cancelTurnId = first.turnId;
-      await assert.rejects(service.request(save, first), /no longer active|unavailable/);
-      assert.equal((await service.list())[0].browserState, 'needs_sign_in');
-      await pool.query("UPDATE turns SET status='running' WHERE id=$1", [first.turnId]);
-      cancelTurnId = undefined;
-      assert.equal((await service.request(save, first)).status, 'session_saved');
-      assert.equal((await service.list())[0].browserState, 'saved');
-      await pool.query(
-        "UPDATE browser_connections SET checked_at='2001-01-01T00:00:00Z' WHERE id=$1",
-        [connectionId],
-      );
-      const checkedAt = (await service.list())[0].checkedAt;
-      assert.deepEqual(
-        await service.request(
-          { action: 'use', url: 'https://example.test/account', connectionId },
-          second,
-        ),
-        { status: 'rejected', code: 'browser_connection_unavailable' },
-      );
-      await pool.query("UPDATE turns SET status='succeeded' WHERE id=$1", [first.turnId]);
-      const priorBindings = bindings.length;
-      cancelTurnId = second.turnId;
-      await assert.rejects(
-        service.request(
-          { action: 'use', url: 'https://example.test/account', connectionId },
-          second,
-        ),
-        /no longer active/,
-      );
-      assert.equal((await service.list())[0].browserState, 'saved');
-      assert.equal((await service.list())[0].checkedAt, checkedAt);
-      await pool.query("UPDATE turns SET status='running' WHERE id=$1", [second.turnId]);
-      cancelTurnId = undefined;
-      page();
-      held = true;
-      assert.deepEqual(
-        await service.request(
-          { action: 'use', url: 'https://example.test/account', connectionId },
-          second,
-        ),
-        { status: 'rejected', code: 'browser_connection_busy' },
-      );
-      held = false;
-      assert.equal(
-        (
-          await service.request(
-            { action: 'use', url: 'https://example.test/account', connectionId },
-            second,
-          )
-        ).status,
-        'session_opened',
-      );
-      assert.equal((await service.list())[0].browserState, 'saved');
-      assert.equal((await service.list())[0].checkedAt, checkedAt);
-      assert.equal(bindings.length, priorBindings + 2);
-      assert.equal(new Set(bindings).size, 1);
-      page();
-      assert.equal((await service.request(save, second)).status, 'session_saved');
-      const recheckedAt = (await service.list())[0].checkedAt;
-      assert.notEqual(recheckedAt, checkedAt);
-      changeOrigin = true;
-      assert.equal(
-        (
-          await service.request(
-            { action: 'use', url: 'https://example.test/account', connectionId },
-            second,
-          )
-        ).status,
-        'needs_sign_in',
-      );
-      assert.equal((await service.list())[0].browserState, 'needs_sign_in');
-      assert.equal((await service.list())[0].checkedAt, recheckedAt);
-      changeOrigin = false;
-      location = 'https://other.test/';
-      assert.equal(
-        (await service.request({ action: 'use', url: 'https://other.test/', connectionId }, second))
-          .status,
-        'session_opened',
-      );
-      assert.equal((await service.list())[0].browserState, 'needs_sign_in');
-      assert.equal(
-        (await service.request({ ...save, url: 'https://other.test/' }, second)).status,
-        'rejected',
-      );
-      page();
-      const other = await createBrowserConnections(pool, { ownerId: 'owner-b', computer });
-      const foreign = { threadId: randomUUID(), turnId: randomUUID() };
-      await pool.query("INSERT INTO threads(id,owner_id,status) VALUES($1,'owner-b','running')", [
-        foreign.threadId,
-      ]);
-      await pool.query(
-        "INSERT INTO turns(id,owner_id,thread_id,status) VALUES($1,'owner-b',$2,'running')",
-        [foreign.turnId, foreign.threadId],
-      );
-      await assert.rejects(
-        other.request({ action: 'use', url: 'https://example.test/', connectionId }, foreign),
-        /unavailable/,
-      );
-      assert.deepEqual(
-        await service.target({ action: 'use', url: 'https://other.test/deep', connectionId }),
-        {
-          origin: 'https://other.test',
-          account: (await service.sessions())[0]!.label,
-          kind: 'session',
-          itemId: connectionId,
-          sessionOrigin: 'https://example.test',
-        },
-      );
-      assert.equal(
-        await service.target({ action: 'connect', url: 'https://new.test/a' }),
-        undefined,
-      );
-      assert.equal(await service.target(save), undefined);
-      assert.equal(
-        await other.target({ action: 'use', url: 'https://example.test/', connectionId }),
-        undefined,
-      );
-      assert.deepEqual(
-        (await service.sessions()).map((session) => [session.kind, session.origin]),
-        [['session', 'https://example.test']],
-      );
-      assert.deepEqual(await other.sessions(), []);
-      await pool.query(
-        "UPDATE browser_connections SET start_url='https://example.test/login?token=synthetic-private#code' WHERE id=$1",
-        [connectionId],
-      );
-      assert.equal((await service.sessions())[0]!.url, 'https://example.test/login');
-      await computer.hold(second.threadId, true);
-      for (const status of ['queued', 'running', 'waiting']) {
-        await pool.query('UPDATE turns SET status=$2 WHERE id=$1', [second.turnId, status]);
-        await assert.rejects(service.disconnect(connectionId), /Stop the active work/);
-        assert.equal(retainedHold, true);
-        assert.equal(removed.length, 0);
-      }
-      await pool.query("UPDATE turns SET status='completed' WHERE id=$1", [second.turnId]);
-      await assert.rejects(
-        service.request({ action: 'use', url: 'https://example.test/', connectionId }, second),
-        /no longer active/,
-      );
-      await service.disconnect(connectionId);
-      assert.deepEqual(removed, [bindings[0]]);
-      await pool.query(
-        "INSERT INTO browser_connections(id,owner_id,origin,start_url,label,profile_id,state) VALUES($1,'owner-a','https://example.test','https://example.test','Synthetic', $2,'disconnecting')",
-        [connectionId, randomUUID()],
-      );
-      assert.equal(
-        await service.target({ action: 'use', url: 'https://example.test/', connectionId }),
-        undefined,
-      );
+      await computer.act('post', { action: 'open', url: origin });
+      await computer.act('post', { action: 'click', selector: '#go' });
+      await computer.act('post', { action: 'wait', text: 'count 1' });
+      assert.equal(posts, 1);
+      await computer.act('post', { action: 'reload' });
+      await computer.act('post', { action: 'wait', load: 'load' });
+      assert.equal(posts, 1);
+      await computer.act('post', { action: 'open', url: origin });
+      await computer.act('post', { action: 'reload' });
+      assert.equal(posts, 1);
     } finally {
-      await pool.end();
-      await admin.query(`DROP SCHEMA ${schema} CASCADE`);
-      await admin.end();
+      await computer.dispose();
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await rm(directory, { recursive: true, force: true });
     }
   },
 );
 
 test(
-  'saved browser analytics exclude private browsing details and stay off after consent changes mid-use',
-  { skip: !process.env.TEST_DATABASE_URL },
+  'private sign-in submits with a button that cannot take focus',
+  { timeout: 60_000 },
   async () => {
-    const schema = `browser_analytics_${randomUUID().replaceAll('-', '')}`;
-    const admin = new pg.Pool({ connectionString: process.env.TEST_DATABASE_URL });
-    await admin.query(`CREATE SCHEMA ${schema}`);
-    const pool = new pg.Pool({
-      connectionString: process.env.TEST_DATABASE_URL,
-      options: `-c search_path=${schema}`,
+    let username = '';
+    const server = createHttpServer((request, response) => {
+      response.setHeader('content-type', 'text/html');
+      if (request.method !== 'POST') {
+        response.end(
+          '<form method="post" action="/session"><input id="account" name="account"><input id="secret" name="secret" type="password"><div id="go" role="button" onclick="this.parentElement.submit()">Sign in</div></form>',
+        );
+        return;
+      }
+      let body = '';
+      request.on('data', (chunk) => (body += chunk));
+      request.on('end', () => {
+        username = new URLSearchParams(body).get('account') ?? '';
+        response.end('<title>Done</title><p>Signed in</p>');
+      });
     });
-    const events: Parameters<ProductAnalytics['capture']>[0][] = [];
-    const analytics = await createAnalytics({
-      environment: 'development',
-      dataRoot: '',
-      installationId: randomUUID(),
-      provider: { capture: (event) => events.push(event), shutdown: async () => {} },
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const directory = await mkdtemp(join(tmpdir(), 'nod-sign-in-button-'));
+    const computer = createAgentBrowserComputer({
+      dataRoot: directory,
+      browserExecutable: process.env.NOD_TEST_BROWSER_EXECUTABLE,
+      privateNetwork: true,
+      headless: true,
     });
     try {
-      const ownerId = 'synthetic-browser-owner';
-      const turn = { threadId: randomUUID(), turnId: randomUUID() };
-      await pool.query(
-        'CREATE TABLE threads(id uuid PRIMARY KEY,owner_id text,archived_at timestamptz)',
-      );
-      await pool.query(
-        'CREATE TABLE turns(id uuid PRIMARY KEY,thread_id uuid,owner_id text,status text)',
-      );
-      await pool.query('INSERT INTO threads VALUES($1,$2,NULL)', [turn.threadId, ownerId]);
-      await pool.query("INSERT INTO turns VALUES($1,$2,$3,'running')", [
-        turn.turnId,
-        turn.threadId,
-        ownerId,
-      ]);
-      let location = 'https://tenant.example.com/account';
-      let waiting: Promise<void> | undefined;
-      let entered = () => {};
-      const computer = {
-        bindProfile: async () => {},
-        hold: async () => {},
-        close: async () => {},
-        deleteProfile: async () => {},
-        act: async () => {
-          entered();
-          await waiting;
-          return { url: location, text: 'Synthetic private account page' };
-        },
-        currentPage: async () => ({ origin: new URL(location).origin, url: location }),
-      } as unknown as Computer;
-      analytics.setUsageData(ownerId, true, randomUUID());
-      const service = await createBrowserConnections(pool, {
-        ownerId,
-        computer,
-        analytics: analytics.forOwner(ownerId),
-        analyticsConsent: () => analytics.consent(ownerId),
+      await computer.act('login', { action: 'open', url: origin });
+      await computer.injectCredentials({
+        threadId: 'login',
+        origin,
+        kind: 'password',
+        username: 'synthetic@example.com',
+        password: 'fixture-secret',
+        usernameSelector: '#account',
+        passwordSelector: '#secret',
+        submitSelector: '#go',
       });
-      const opened = await service.request(
-        {
-          action: 'connect',
-          url: 'https://tenant.example.com/login?secret=synthetic-private',
-          label: 'Private fixture account',
-        },
-        turn,
-      );
-      assert.ok('connectionId' in opened && opened.connectionId);
-      const id = opened.connectionId;
-      const use = () => service.request({ action: 'use', url: location, connectionId: id }, turn);
-      await use();
-      assert.equal(events.filter((event) => event.event === 'service_used').length, 0);
-      await service.request(
-        { action: 'save', url: location, connectionId: id, signedIn: true },
-        turn,
-      );
-      await use();
-      const count = events.length;
-      location = 'https://other.example.org/private-path?secret=synthetic-private';
-      await use();
-      assert.equal(events.length, count);
-      location = 'https://tenant.example.com/account';
-      let release = () => {};
-      const started = new Promise<void>((resolve) => {
-        entered = resolve;
-      });
-      waiting = new Promise<void>((resolve) => {
-        release = resolve;
-      });
-      const inFlight = use();
-      await started;
-      analytics.setUsageData(ownerId, false, randomUUID());
-      analytics.setUsageData(ownerId, true, randomUUID());
-      release();
-      await inFlight;
-      assert.equal(events.length, count);
-      waiting = undefined;
-      analytics.setUsageData(ownerId, false, randomUUID());
-      await use();
-      assert.equal(events.length, count);
-      analytics.setUsageData(ownerId, true, randomUUID());
-      await use();
-      assert.equal(events.length, count + 1);
-      const serialized = JSON.stringify(events);
-      for (const value of [
-        'tenant.',
-        'private-path',
-        'synthetic-private',
-        'Private fixture account',
-        id,
-      ])
-        assert.ok(!serialized.includes(value));
+      await computer.act('login', { action: 'wait', text: 'Signed in' });
+      assert.equal(username, 'synthetic@example.com');
     } finally {
-      await analytics.shutdown();
-      await pool.end();
-      await admin.query(`DROP SCHEMA ${schema} CASCADE`);
-      await admin.end();
+      await computer.dispose();
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await rm(directory, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  'private submission stops before a click when its browser closes',
+  { timeout: 20_000 },
+  async () => {
+    let submissions = 0;
+    const server = createHttpServer((request, response) => {
+      response.setHeader('content-type', 'text/html');
+      if (request.url === '/submit') {
+        submissions++;
+        response.end('<h1>Unexpected submission</h1>');
+      } else
+        response.end(`<form action="/submit" method="post"><input id="password" type="password"><button id="submit" disabled>Continue</button></form><script>
+        document.querySelector('input').oninput=()=>{clearTimeout(window.validation);window.validation=setTimeout(()=>document.querySelector('button').disabled=false,1500)};
+      </script>`);
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const directory = await mkdtemp(join(tmpdir(), 'nod-private-close-'));
+    let disabled!: () => void;
+    const waiting = new Promise<void>((resolve) => {
+      disabled = resolve;
+    });
+    const computer = createAgentBrowserComputer({
+      dataRoot: directory,
+      browserExecutable: process.env.NOD_TEST_BROWSER_EXECUTABLE,
+      privateNetwork: true,
+      headless: true,
+      daemonCommand: async (path, command, signal, timeout, maxBytes) => {
+        const result = await existingDaemonCommand(path, command, signal, timeout, maxBytes);
+        if (command.action === 'isenabled' && result.enabled === false) disabled();
+        return result;
+      },
+    });
+    try {
+      await computer.act('closing', { action: 'open', url: origin });
+      const outcome = computer
+        .injectCredentials({
+          threadId: 'closing',
+          origin,
+          kind: 'password',
+          password: 'Synthetic close password',
+          passwordSelector: '#password',
+          submitSelector: '#submit',
+        })
+        .then(
+          () => true,
+          () => false,
+        );
+      await waiting;
+      const [submitted] = await Promise.all([outcome, computer.discard('closing')]);
+      assert.equal(submitted, false);
+      assert.equal(submissions, 0);
+    } finally {
+      await computer.dispose();
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await rm(directory, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  'private submission stops before a click when its operation is cancelled',
+  { timeout: 20_000 },
+  async () => {
+    let submissions = 0;
+    const controller = new AbortController();
+    const validated = deferred();
+    const enabled = deferred();
+    const server = createHttpServer(async (request, response) => {
+      response.setHeader('content-type', 'text/html');
+      if (request.url === '/submit') {
+        submissions++;
+        response.end('<h1>Unexpected submission</h1>');
+      } else if (request.url === '/validated') {
+        await validated.promise;
+        response.end();
+      } else if (request.url === '/enabled') {
+        enabled.resolve();
+        response.end();
+      } else
+        response.end(`<form action="/submit" method="post"><input id="password" type="password"><button id="submit" disabled>Continue</button></form><script>
+        document.querySelector('input').oninput=()=>{window.validation??=fetch('/validated').then(()=>{document.querySelector('button').disabled=false;fetch('/enabled')})};
+      </script>`);
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const directory = await mkdtemp(join(tmpdir(), 'nod-private-close-'));
+    let disabled!: () => void;
+    const waiting = new Promise<void>((resolve) => {
+      disabled = resolve;
+    });
+    const computer = createAgentBrowserComputer({
+      dataRoot: directory,
+      browserExecutable: process.env.NOD_TEST_BROWSER_EXECUTABLE,
+      privateNetwork: true,
+      headless: true,
+      daemonCommand: async (path, command, signal, timeout, maxBytes) => {
+        const result = await existingDaemonCommand(path, command, signal, timeout, maxBytes);
+        if (command.action === 'isenabled' && result.enabled === false) disabled();
+        return result;
+      },
+    });
+    try {
+      await computer.act('closing', { action: 'open', url: origin });
+      const outcome = computer
+        .injectCredentials(
+          {
+            threadId: 'closing',
+            origin,
+            kind: 'password',
+            password: 'Synthetic close password',
+            passwordSelector: '#password',
+            submitSelector: '#submit',
+          },
+          controller.signal,
+        )
+        .then(
+          () => true,
+          () => false,
+        );
+      await waiting;
+      controller.abort();
+      const submitted = await outcome;
+      validated.resolve();
+      await enabled.promise;
+      await delay(300);
+      assert.equal(submitted, false);
+      assert.equal(submissions, 0);
+      await computer.act('closing', { action: 'reload' });
+      assert.equal((await computer.currentPage('closing')).origin, origin);
+    } finally {
+      await computer.dispose();
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await rm(directory, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  'private submission stops before a queued click reaches the browser',
+  { timeout: 20_000 },
+  async () => {
+    let submissions = 0;
+    const controller = new AbortController();
+    const server = createHttpServer((request, response) => {
+      response.setHeader('content-type', 'text/html');
+      if (request.url === '/submit') {
+        submissions++;
+        response.end('<h1>Unexpected submission</h1>');
+      } else
+        response.end(`<form action="/submit" method="post"><input id="password" type="password"><button id="submit" disabled>Continue</button></form><script>
+        document.querySelector('input').oninput=()=>{clearTimeout(window.validation);window.validation=setTimeout(()=>document.querySelector('button').disabled=false,300)};
+      </script>`);
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const directory = await mkdtemp(join(tmpdir(), 'nod-private-close-'));
+    let disabled!: () => void;
+    const waiting = new Promise<void>((resolve) => {
+      disabled = resolve;
+    });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const computer = createAgentBrowserComputer({
+      dataRoot: directory,
+      browserExecutable: process.env.NOD_TEST_BROWSER_EXECUTABLE,
+      privateNetwork: true,
+      headless: true,
+      daemonCommand: async (path, command, signal, timeout, maxBytes) => {
+        if (command.action === 'click' && command.selector === '#submit') {
+          disabled();
+          await gate;
+        }
+        return existingDaemonCommand(path, command, signal, timeout, maxBytes);
+      },
+    });
+    try {
+      await computer.act('closing', { action: 'open', url: origin });
+      const outcome = computer
+        .injectCredentials(
+          {
+            threadId: 'closing',
+            origin,
+            kind: 'password',
+            password: 'Synthetic close password',
+            passwordSelector: '#password',
+            submitSelector: '#submit',
+          },
+          controller.signal,
+        )
+        .then(
+          () => true,
+          () => false,
+        );
+      await waiting;
+      controller.abort();
+      release();
+      const submitted = await outcome;
+      await delay(500);
+      assert.equal(submissions, 0);
+      assert.equal(submitted, false);
+      await computer.act('closing', { action: 'open', url: origin });
+      assert.equal((await computer.currentPage('closing')).origin, origin);
+    } finally {
+      release();
+      await computer.dispose();
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await rm(directory, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  'private card submission stops before a click when its operation is cancelled',
+  { timeout: 20_000 },
+  async () => {
+    let submissions = 0;
+    const controller = new AbortController();
+    const validated = deferred();
+    const enabled = deferred();
+    const server = createHttpServer(async (request, response) => {
+      response.setHeader('content-type', 'text/html');
+      if (request.url === '/submit') {
+        submissions++;
+        response.end('<h1>Unexpected submission</h1>');
+      } else if (request.url === '/validated') {
+        await validated.promise;
+        response.end();
+      } else if (request.url === '/enabled') {
+        enabled.resolve();
+        response.end();
+      } else
+        response.end(`<form action="/submit" method="post"><input id="password" type="password"><button id="submit" disabled>Continue</button></form><script>
+        document.querySelector('input').oninput=()=>{window.validation??=fetch('/validated').then(()=>{document.querySelector('button').disabled=false;fetch('/enabled')})};
+      </script>`);
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const directory = await mkdtemp(join(tmpdir(), 'nod-private-close-'));
+    let disabled!: () => void;
+    const waiting = new Promise<void>((resolve) => {
+      disabled = resolve;
+    });
+    const computer = createAgentBrowserComputer({
+      dataRoot: directory,
+      browserExecutable: process.env.NOD_TEST_BROWSER_EXECUTABLE,
+      privateNetwork: true,
+      headless: true,
+      daemonCommand: async (path, command, signal, timeout, maxBytes) => {
+        const result = await existingDaemonCommand(path, command, signal, timeout, maxBytes);
+        if (command.action === 'isenabled' && result.enabled === false) disabled();
+        return result;
+      },
+    });
+    try {
+      await computer.act('closing', { action: 'open', url: origin });
+      const fields = { number: '#password' };
+      const destinations = await computer.cardDestinations('closing', fields);
+      const outcome = computer
+        .fillCard(
+          {
+            threadId: 'closing',
+            fields,
+            ...destinations,
+            card: {
+              cardNumber: '4111111111111111',
+              expiryMonth: 12,
+              expiryYear: 2099,
+              cardholder: 'Synthetic owner',
+            },
+            submitSelector: '#submit',
+          },
+          controller.signal,
+        )
+        .then(
+          () => true,
+          () => false,
+        );
+      await waiting;
+      controller.abort();
+      const submitted = await outcome;
+      validated.resolve();
+      await enabled.promise;
+      await delay(300);
+      assert.equal(submitted, false);
+      assert.equal(submissions, 0);
+      await computer.act('closing', { action: 'reload' });
+      assert.equal((await computer.currentPage('closing')).origin, origin);
+    } finally {
+      await computer.dispose();
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await rm(directory, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  'private submission refuses disabled or changed targets and preserves query errors',
+  { timeout: 60_000 },
+  async () => {
+    let submissions = 0;
+    let mode: 'disabled' | 'early' | 'moving' | 'missing' = 'disabled';
+    let interrupted = false;
+    let failedQuery: unknown;
+    let queries = 0;
+    const secret = 'Synthetic disabled-submit password';
+    const server = createHttpServer((request, response) => {
+      response.setHeader('content-type', 'text/html');
+      if (request.url === '/submit') {
+        submissions++;
+        response.end('<h1>Unexpected submission</h1>');
+      } else if (request.url === '/changed') {
+        response.end('<h1>Changed page</h1>');
+      } else {
+        response.end(`<h1>Private entry fixture</h1><form action="/submit" method="post"><input id="password" type="password"><button id="submit" disabled>Continue</button></form><script>
+          document.querySelector('input').oninput=()=>{${request.url === '/early' ? "if (!window.moving) { window.moving=true; setTimeout(()=>location.assign('/changed'),500); }" : ''}};
+        </script>`);
+      }
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const directory = await mkdtemp(join(tmpdir(), 'nod-private-disabled-'));
+    const computer = createAgentBrowserComputer({
+      dataRoot: directory,
+      browserExecutable: process.env.NOD_TEST_BROWSER_EXECUTABLE,
+      privateNetwork: true,
+      headless: true,
+      get submitReadyMs() {
+        return mode === 'disabled' ? 300 : undefined;
+      },
+      daemonCommand: async (path, command, signal, timeout, maxBytes) => {
+        if (command.action === 'isenabled' && command.selector === '#submit') {
+          queries++;
+          if ((mode === 'moving' || mode === 'missing') && !interrupted) {
+            interrupted = true;
+            if (mode === 'moving') {
+              const connection = await existingDaemonCommand(path, { action: 'cdp_url' });
+              const tabs = await existingDaemonCommand(path, { action: 'tab_list' });
+              const tab = (tabs.tabs as { active: boolean; targetId: string }[]).find(
+                (value) => value.active,
+              )!;
+              const probe = await openDevtools(String(connection.cdpUrl), tab.targetId);
+              try {
+                const before = await probe.document();
+                await existingDaemonCommand(path, {
+                  action: 'evaluate',
+                  script: "setTimeout(() => location.assign('/changed'), 0)",
+                });
+                const deadline = performance.now() + 5000;
+                while (
+                  (await probe.document().catch(() => before)) === before &&
+                  performance.now() < deadline
+                )
+                  await delay(20);
+                assert.notEqual(await probe.document(), before);
+              } finally {
+                probe.close();
+              }
+            } else {
+              await existingDaemonCommand(path, {
+                action: 'evaluate',
+                script: "document.querySelector('#submit').remove()",
+              });
+            }
+          }
+        }
+        try {
+          return await existingDaemonCommand(path, command, signal, timeout, maxBytes);
+        } catch (error) {
+          if (command.action === 'isenabled') failedQuery = error;
+          throw error;
+        }
+      },
+    });
+    try {
+      for (const value of ['disabled', 'early', 'moving', 'missing'] as const) {
+        mode = value;
+        interrupted = false;
+        failedQuery = undefined;
+        queries = 0;
+        await computer.act('disabled', { action: 'open', url: `${origin}/${mode}` });
+        await assert.rejects(
+          computer.injectCredentials({
+            threadId: 'disabled',
+            origin,
+            kind: 'password',
+            password: secret,
+            passwordSelector: '#password',
+            submitSelector: '#submit',
+          }),
+          (error: unknown) => {
+            if (mode === 'missing') {
+              assert.ok(failedQuery);
+              assert.equal(error, failedQuery);
+            } else {
+              assert.ok(
+                error instanceof BrowserActionError,
+                `Expected ${mode} refusal; received ${error instanceof Error ? error.constructor.name : typeof error}.`,
+              );
+              assert.equal(
+                error.code,
+                mode === 'disabled' ? 'browser_card_disabled' : 'browser_card_changed',
+              );
+            }
+            assert.equal((error as Error).message.includes(secret), false);
+            return true;
+          },
+        );
+        assert.equal(submissions, 0);
+        if (mode === 'moving' || mode === 'missing') assert.equal(queries, 1);
+        if (mode === 'early' || mode === 'moving') {
+          const page = await computer.act('disabled', { action: 'snapshot' });
+          assert.match(page.text, /Changed page/);
+          assert.equal(page.text.includes(secret), false);
+        } else {
+          await assert.rejects(
+            computer.act('disabled', { action: 'snapshot' }),
+            (error: unknown) =>
+              error instanceof BrowserActionError && error.code === 'browser_card_paused',
+          );
+          await computer.act('disabled', { action: 'reload' });
+          assert.match(
+            (await computer.act('disabled', { action: 'snapshot' })).text,
+            /Private entry fixture/,
+          );
+        }
+      }
+    } finally {
+      await computer.dispose();
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await rm(directory, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  'private submission keeps SPA state, delayed requests and field formats, and pauses scripts while a value stays',
+  { timeout: 60_000 },
+  async () => {
+    const submitted = deferred<string>();
+    const cardSubmitted = deferred<string>();
+    let submissions = 0;
+    let identifierSubmissions = 0;
+    const server = createHttpServer(async (request, response) => {
+      response.setHeader('content-type', 'text/html');
+      if (request.url === '/record') {
+        let body = '';
+        for await (const bytes of request) body += bytes;
+        submissions++;
+        submitted.resolve(body);
+        response.end('Accepted');
+      } else if (request.url === '/identifier-record') {
+        let body = '';
+        for await (const bytes of request) body += bytes;
+        assert.equal(body, 'synthetic@example.test');
+        identifierSubmissions++;
+        response.end('Accepted');
+      } else if (request.url === '/card-record') {
+        let body = '';
+        for await (const bytes of request) body += bytes;
+        cardSubmitted.resolve(body);
+        response.end('Accepted');
+      } else if (request.url === '/delayed') {
+        response.end(`<input id="company"><input id="password" type="password"><button id="submit">Continue</button><script>
+        document.querySelector('button').onclick = () => setTimeout(() => fetch('/record', { method: 'POST', body: JSON.stringify({company: document.querySelector('#company').value, password: document.querySelector('#password').value}) }), 300);
+      </script>`);
+      } else if (request.url === '/card') {
+        response.end(
+          '<h2>Order total EUR 30</h2><input id="number"><select id="month"><option value="">Choose month</option><option value="aug">August</option></select><input id="year"><input id="expiry"><button id="submit">Pay</button><script>document.querySelector("button").onclick = () => fetch("/card-record", {method:"POST", body:JSON.stringify({month:document.querySelector("#month").value, year:document.querySelector("#year").value, expiry:document.querySelector("#expiry").value})});</script>',
+        );
+      } else {
+        response.end(`<button id="login">Log in</button><dialog><input id="username" aria-label="Email"><button id="submit" disabled>Continue</button></dialog><script>
+        document.querySelector('#login').onclick = () => document.querySelector('dialog').showModal();
+        document.querySelector('#username').${request.url === '/blur' ? 'onblur' : 'oninput'} = () => { clearTimeout(window.validation); document.querySelector('#submit').disabled = true; window.validation = setTimeout(() => document.querySelector('#submit').disabled = false, 800); };
+        document.querySelector('#submit').onclick = async () => { await fetch('/identifier-record', {method: 'POST', body: document.querySelector('#username').value}); document.querySelector('dialog').innerHTML = '<h1>Password step</h1><input type="password" id="password">'; };
+      </script>`);
+      }
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const directory = await mkdtemp(join(tmpdir(), 'nod-private-state-'));
+    const computer = createAgentBrowserComputer({
+      dataRoot: directory,
+      browserExecutable: process.env.NOD_TEST_BROWSER_EXECUTABLE,
+      privateNetwork: true,
+      headless: true,
+    });
+    try {
+      for (const trigger of ['input', 'blur']) {
+        for (const refs of [false, true]) {
+          const before = identifierSubmissions;
+          await computer.act('state', {
+            action: 'open',
+            url: trigger === 'blur' ? `${origin}/blur` : origin,
+          });
+          await computer.act('state', { action: 'click', selector: '#login' });
+          const page = (await computer.act('state', { action: 'snapshot' })).text;
+          const ref = (name: string) => {
+            const value = new RegExp(`"${name}"[^\\n]*ref=(e\\d+)`).exec(page)?.[1];
+            assert.ok(value);
+            return `@${value}`;
+          };
+          await computer.injectCredentials({
+            threadId: 'state',
+            origin,
+            kind: 'identifier',
+            username: 'synthetic@example.test',
+            usernameSelector: refs ? ref('Email') : '#username',
+            submitSelector: refs ? ref('Continue') : '#submit',
+          });
+          await computer.act('state', { action: 'wait', text: 'Password step' });
+          assert.match((await computer.act('state', { action: 'snapshot' })).text, /Password step/);
+          assert.equal(identifierSubmissions, before + 1);
+        }
+      }
+      await computer.act('state', { action: 'open', url: `${origin}/delayed` });
+      await computer.act('state', {
+        action: 'fill',
+        selector: '#company',
+        text: 'Synthetic company',
+      });
+      await computer.act('state', { action: 'evaluate', script: 'document.title' });
+      await computer.injectCredentials({
+        threadId: 'state',
+        origin,
+        kind: 'password',
+        password: 'Synthetic private value',
+        passwordSelector: '#password',
+        submitSelector: '#submit',
+      });
+      assert.deepEqual(JSON.parse(await submitted.promise), {
+        company: 'Synthetic company',
+        password: 'Synthetic private value',
+      });
+      assert.equal(submissions, 1);
+      assert.equal(
+        (await computer.act('state', { action: 'snapshot' })).text.includes(
+          'Synthetic private value',
+        ),
+        false,
+      );
+      await assert.rejects(
+        computer.act('state', {
+          action: 'evaluate',
+          script: 'Promise.resolve(document.querySelector("#password").value.length)',
+        }),
+        /scripts are paused/,
+      );
+      await computer.act('state', { action: 'open', url: `${origin}/card` });
+      const fields = {
+        number: '#number',
+        expiryMonth: '#month',
+        expiryYear: { selector: '#year', format: 'YY' },
+        expiry: { selector: '#expiry', format: 'YYYY-MM' },
+      };
+      const bound = await computer.cardDestinations('state', fields);
+      await computer.fillCard({
+        threadId: 'state',
+        ...bound,
+        fields,
+        submitSelector: '#submit',
+        card: {
+          cardNumber: '4242424242424242',
+          expiryMonth: 8,
+          expiryYear: 2030,
+          cardholder: 'Synthetic owner',
+        },
+      });
+      assert.deepEqual(JSON.parse(await cardSubmitted.promise), {
+        month: 'aug',
+        year: '30',
+        expiry: '2030-08',
+      });
+      assert.match(
+        (await computer.act('state', { action: 'snapshot' })).text,
+        /Order total EUR 30/,
+      );
+      await assert.rejects(
+        computer.act('state', {
+          action: 'evaluate',
+          script: 'document.querySelector("#number").value',
+        }),
+        /scripts are paused/,
+      );
+      await computer.act('fence', { action: 'open', url: `${origin}/card` });
+      await computer.act('fence', {
+        action: 'evaluate',
+        script: 'globalThis.__nodScripted = false',
+      });
+      const restarted = createAgentBrowserComputer({
+        dataRoot: directory,
+        browserExecutable: process.env.NOD_TEST_BROWSER_EXECUTABLE,
+        privateNetwork: true,
+        headless: true,
+      });
+      try {
+        assert.equal((await restarted.act('fence', { action: 'snapshot' })).url, `${origin}/card`);
+        assert.equal(
+          (await restarted.cardDestinations('fence', fields)).destinations.number,
+          origin,
+        );
+      } finally {
+        await restarted.dispose();
+      }
+    } finally {
+      await computer.dispose();
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await rm(directory, { recursive: true, force: true });
     }
   },
 );

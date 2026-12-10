@@ -52,12 +52,6 @@
 .usage-limit-input .input {
   width: 96px;
   min-height: var(--control-height-sm);
-  appearance: textfield;
-}
-.usage-limit-input .input::-webkit-inner-spin-button,
-.usage-limit-input .input::-webkit-outer-spin-button {
-  appearance: none;
-  margin: 0;
 }
 .usage-row-cost {
   display: grid;
@@ -272,4 +266,12 @@
 }
 .usage-log-link:hover {
   text-decoration: underline;
+}
+
+.usage-log-rows .workspace-command-line {
+  grid-column: 2 / -1;
+  height: 26px;
+}
+.usage-log li[data-helper='true'] .workspace-command-line {
+  padding-left: 16px;
 }

@@ -1,3 +1,4 @@
+import { logFailure } from '../../ports/failure-log.ts';
 import {
   spawn,
   type ChildProcessWithoutNullStreams,
@@ -7,6 +8,10 @@ import { createHash } from 'node:crypto';
 import { serviceEnvironment } from '../process.ts';
 import type { ConnectedCli } from '../../ports/computer.ts';
 import { threadIdentity } from '../../ports/thread-identity.ts';
+import {
+  appEnvironmentNamePattern,
+  appEnvironmentNameMaxLength,
+} from '../../shared/app-definitions.ts';
 import type { CommandProcess } from '../command-process.ts';
 
 const cliInstallProgram = `import bz2,fcntl,gzip,hashlib,json,lzma,os,shutil,subprocess,sys
@@ -73,7 +78,17 @@ const workspaceCommandProgram = `import os,sys,json,base64,selectors,subprocess,
 import ctypes
 try: ctypes.CDLL(None,use_errno=True).prctl(36,1,0,0,0)
 except Exception: pass
-line=sys.stdin.buffer.raw.readline()
+def read_request():
+ buf=bytearray()
+ while True:
+  chunk=sys.stdin.buffer.raw.read(65536)
+  if not chunk: return bytes(buf),b''
+  nl=chunk.find(b'\\n')
+  if nl>=0:
+   buf.extend(chunk[:nl+1])
+   return bytes(buf),chunk[nl+1:]
+  buf.extend(chunk)
+  if len(buf)>1048576: raise ValueError('request_too_large')
 home=None
 def sealed(path):
  path=os.path.realpath(path)
@@ -84,10 +99,12 @@ def sealed(path):
   if part=='/': return path
   part=os.path.dirname(part)
 try:
+ line,control=read_request()
+ if not line: raise ValueError('empty_request')
  r=json.loads(line)
  if not isinstance(r['args'],list) or not all(isinstance(v,str) for v in r['args']): raise ValueError()
  env=r.get('environment',{})
- if not isinstance(env,dict) or not all(isinstance(k,str) and re.fullmatch(r'[A-Z][A-Z0-9_]{0,63}(?:TOKEN|KEY|SECRET|PASSWORD|_ID|_SID)',k) and isinstance(v,str) and v for k,v in env.items()): raise ValueError()
+ if not isinstance(env,dict) or not all(isinstance(k,str) and len(k)<=${appEnvironmentNameMaxLength} and re.fullmatch(${JSON.stringify(appEnvironmentNamePattern.source)},k) and isinstance(v,str) and v for k,v in env.items()): raise ValueError()
  limit=int(r['maxBytes'])
  timeout=float(r['timeoutMs'])/1000
  if limit<1 or not 0<timeout: raise ValueError()
@@ -104,19 +121,23 @@ try:
   system='/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
   base={'HOME':home,'XDG_CONFIG_HOME':home+'/.config','LANG':'C.UTF-8'}
   steps=[([sys.executable,'-I','-c',${JSON.stringify(cliInstallProgram)},prefix,json.dumps(cli)],{**base,'PATH':system},install),([prefix+'/bin/'+cli['command'],*r['args']],{**base,'PATH':prefix+'/bin:'+system,**env},timeout)]
-except Exception:
+except Exception as error:
  if home: shutil.rmtree(home,ignore_errors=True)
- print(json.dumps({'type':'error'}),flush=True)
+ text=str(error)
+ detail=text if re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{0,63}',text) else type(error).__name__
+ print(json.dumps({'type':'error','reason':'invalid_request','detail':detail}),flush=True)
  sys.exit(1)
 sel=selectors.DefaultSelector()
 sel.register(sys.stdin.buffer.raw,selectors.EVENT_READ,'control')
 reason=None
 stopping=None
-killed=False
+last_kill=0.0
 sent=0
-control=b''
 connected=True
 p=None
+code=-15
+last=True
+log=b''
 def send(value):
  global connected
  try:
@@ -180,7 +201,9 @@ def group_running():
  try: os.killpg(p.pid,0);return True
  except ProcessLookupError: return False
  except PermissionError: return True
+if len(control)>1024 or b'\\n' in control: cancel('cancelled')
 for index,(args,child_env,seconds) in enumerate(steps):
+ if reason: break
  last=index==len(steps)-1
  try:
   if cli is not None:
@@ -190,7 +213,7 @@ for index,(args,child_env,seconds) in enumerate(steps):
   output('stderr',b'The connected CLI install is not sealed. Propose it again.\\n')
   finish({'type':'exit','code':126,'reason':None})
  try: p=subprocess.Popen(args,stdin=subprocess.PIPE if last else subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True,env=child_env,cwd=home)
- except OSError as error:
+ except (OSError,ValueError) as error:
   output('stderr',(str(error)+'\\n').encode())
   finish({'type':'exit','code':127,'reason':None})
  sel.register(p.stdout,selectors.EVENT_READ,'stdout')
@@ -200,11 +223,11 @@ for index,(args,child_env,seconds) in enumerate(steps):
  deadline=time.monotonic()+seconds
  while True:
   now=time.monotonic()
-  if now>=deadline: cancel('timeout')
-  if reason and not killed and now-stopping>=2:
+  if now>=deadline: cancel('timeout' if last else 'install')
+  if reason and now-stopping>=2 and now-last_kill>=0.25:
    kill(signal.SIGKILL)
-   killed=True
-  if reason and now-stopping>=6: finish({'type':'error'})
+   last_kill=now
+  if reason and now-stopping>=6: finish({'type':'error','reason':'stop_timeout'})
   for key,_ in sel.select(0.05):
    try: chunk=os.read(key.fileobj.fileno(),16384)
    except OSError: chunk=b''
@@ -237,10 +260,59 @@ for index,(args,child_env,seconds) in enumerate(steps):
  p.wait()
  if reason or code: break
 if code and not last and not reason: output('stderr',log[-limit:])
-finish({'type':'exit','code':code,'reason':reason})
+finish({'type':'exit','code':code if p else -15,'reason':reason})
 `;
 
+const commandStopProgram = `import os,sys,signal,time
+proc=sys.argv[1]
+user=os.getuid()
+if not os.path.isdir(proc): sys.exit('The workspace has no %s to check its processes.'%proc)
+def scan():
+ table={}
+ for name in os.listdir(proc):
+  if not name.isdigit(): continue
+  try:
+   owner=os.stat(proc+'/'+name).st_uid
+   with open(proc+'/'+name+'/stat') as f: values=f.read().rsplit(')',1)[1].split()
+   table[int(name)]=(owner,values[0],int(values[1]),int(values[19]))
+  except (FileNotFoundError,ProcessLookupError): pass
+  except Exception as error: sys.exit('Nod could not read process %s: %s.'%(name,error))
+ ancestors=set()
+ pid=os.getpid()
+ while pid in table and pid not in ancestors:
+  ancestors.add(pid)
+  pid=table[pid][2]
+ try:
+  with open(proc+'/1/cmdline','rb') as f: init=os.path.basename(f.read().split(b'\\0')[0]) in [b'docker-init',b'tini']
+ except Exception as error: sys.exit('Nod could not read the workspace init process: %s.'%error)
+ children=sorted((started,pid) for pid,(_,_,parent,started) in table.items() if parent==1)
+ main=children[0][1] if init and children else None
+ return {pid:state for pid,(owner,state,_,_) in table.items() if owner==user and state not in ['Z','X'] and pid not in ancestors and pid not in [1,main]}
+deadline=time.monotonic()+10
+while True:
+ found=scan()
+ if not found: sys.exit(0)
+ if time.monotonic()>deadline:
+  counts={}
+  for state in found.values(): counts[state]=counts.get(state,0)+1
+  states=','.join('%s=%d'%(state,counts[state]) for state in sorted(counts))
+  sys.exit('%d workspace processes are still running after SIGKILL (states: %s).'%(len(found),states))
+ for pid in found:
+  try: os.kill(pid,signal.SIGKILL)
+  except ProcessLookupError: pass
+  except OSError as error: sys.exit('Nod could not stop process %d: %s.'%(pid,error))
+ time.sleep(0.1)
+`;
+
+const byteSize = (bytes: number) =>
+  bytes % 1048576 === 0
+    ? `${bytes / 1048576} MB`
+    : bytes % 1024 === 0
+      ? `${bytes / 1024} KB`
+      : `${bytes}-byte`;
+
 export class WorkspaceCommandError extends Error {
+  stop?: (signal?: AbortSignal) => Promise<void>;
   constructor(
     readonly uncertain: boolean,
     message: string,
@@ -268,32 +340,53 @@ export async function runWorkspaceCommand(options: {
   onData?(chunk: Buffer): void;
   spawn?: WorkspaceCommandLauncher;
   drainTimeoutMs?: number;
+  transportGraceMs?: number;
 }): Promise<{ stdout: Buffer; stderr: Buffer; exitCode: number }> {
   if (!/^nod-workspace(?:-[a-zA-Z0-9_-]+)?$/.test(options.container))
     throw new Error('WORKSPACE_CONTAINER must identify a Nod workspace.');
   const id = threadIdentity(options.threadId);
-  return runSupervisedCommand({
-    ...options,
-    launch: () =>
-      (options.spawn ?? spawn)(
-        'docker',
-        [
-          'exec',
-          '-i',
-          '--user',
-          options.cli ? `${connectedUser(options.cli)}:1002` : 'node',
-          '--workdir',
-          options.cli ? '/var/tmp' : `/workspace/${id}`,
-          options.container,
-          '/usr/bin/python3',
-          '-I',
-          '-u',
-          '-c',
-          workspaceCommandProgram,
-        ],
-        { env: serviceEnvironment(), shell: false },
-      ),
-  });
+  const launch = (workdir: string) => () =>
+    (options.spawn ?? spawn)(
+      'docker',
+      [
+        'exec',
+        '-i',
+        '--user',
+        options.cli ? `${connectedUser(options.cli)}:1002` : 'node',
+        '--workdir',
+        workdir,
+        options.container,
+        '/usr/bin/python3',
+        '-I',
+        '-u',
+        '-c',
+        workspaceCommandProgram,
+      ],
+      { env: serviceEnvironment(), shell: false },
+    );
+  try {
+    return await runSupervisedCommand({
+      ...options,
+      launch: launch(options.cli ? '/var/tmp' : `/workspace/${id}`),
+    });
+  } catch (error) {
+    if (error instanceof WorkspaceCommandError && error.uncertain)
+      error.stop = async (signal) => {
+        const result = await runSupervisedCommand({
+          args: ['/usr/bin/python3', '-I', '-c', commandStopProgram, '/proc'],
+          signal,
+          timeoutMs: 30_000,
+          maxBytes: 4096,
+          launch: launch('/var/tmp'),
+        });
+        if (result.exitCode)
+          throw new Error(
+            result.stderr.toString().trim() ||
+              `The process check exited with code ${result.exitCode}.`,
+          );
+      };
+    throw error;
+  }
 }
 
 function runSupervisedCommand(options: {
@@ -310,7 +403,7 @@ function runSupervisedCommand(options: {
   launch(): CommandProcess;
 }): Promise<{ stdout: Buffer; stderr: Buffer; exitCode: number }> {
   options.signal?.throwIfAborted();
-  const transportGraceMs = options.transportGraceMs ?? 0;
+  const transportGraceMs = options.transportGraceMs ?? (process.platform === 'win32' ? 15_000 : 0);
   if (!Number.isInteger(transportGraceMs) || transportGraceMs < 0 || transportGraceMs > 300_000)
     throw new Error('The workspace transport grace period is invalid.');
   const timeoutMs = Math.max(1, options.timeoutMs ?? 30_000);
@@ -346,8 +439,12 @@ function runSupervisedCommand(options: {
     let cancelling = false;
     let response: { code: number; reason: string | null } | undefined;
     let drain: ReturnType<typeof setTimeout> | undefined;
+    let exceeded: 'timeout' | 'limit' | undefined;
     const timer = setTimeout(
-      () => cancel(),
+      () => {
+        exceeded ??= 'timeout';
+        cancel();
+      },
       Math.min(
         transportGraceMs + timeoutMs + (options.cli ? cliInstallTimeoutMs : 0) + 1000,
         2 ** 31 - 1,
@@ -358,17 +455,16 @@ function runSupervisedCommand(options: {
       clearTimeout(drain);
       options.signal?.removeEventListener('abort', cancel);
     };
-    const unavailable = () => {
+    let transportError = '';
+    const unavailable = (reason: string) => {
       if (settled) return;
       settled = true;
+      logFailure('workspace_command_failed', new Error(reason));
       cleanup();
       child.stdin.destroy();
       child.kill('SIGKILL');
       reject(
-        new WorkspaceCommandError(
-          true,
-          'The workspace command did not stop safely. Restart Nod before continuing.',
-        ),
+        new WorkspaceCommandError(true, `The workspace command did not stop safely: ${reason}.`),
       );
     };
     function cancel() {
@@ -376,12 +472,21 @@ function runSupervisedCommand(options: {
       cancelling = true;
       clearTimeout(timer);
       if (!response) child.stdin.write('{"type":"cancel"}\n');
-      drain = setTimeout(unavailable, options.drainTimeoutMs ?? 8000);
+      const drainMs = options.drainTimeoutMs ?? 8000;
+      drain = setTimeout(() => {
+        const detail = transportError.trim();
+        unavailable(
+          `it did not confirm it stopped within ${drainMs / 1000} seconds${detail ? ` (${detail})` : ''}`,
+        );
+      }, drainMs);
     }
     options.signal?.addEventListener('abort', cancel, { once: true });
-    child.on('error', unavailable);
-    child.stdin.on('error', unavailable);
-    child.stderr.resume();
+    child.on('error', (error) => unavailable(`its command stream failed (${error.message})`));
+    child.stdin.on('error', (error) => unavailable(`its command stream failed (${error.message})`));
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk: string) => {
+      transportError = (transportError + chunk).slice(-500);
+    });
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk: string) => {
       incoming += chunk;
@@ -392,10 +497,24 @@ function runSupervisedCommand(options: {
           const frame = JSON.parse(line);
           if (response) throw new Error();
           if (
+            frame.type === 'error' &&
+            typeof frame.reason === 'string' &&
+            ['invalid_request', 'stop_timeout'].includes(frame.reason)
+          ) {
+            const detail =
+              typeof frame.detail === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(frame.detail)
+                ? `: ${frame.detail}`
+                : '';
+            return unavailable(
+              frame.reason === 'stop_timeout'
+                ? 'its command did not stop within 6 seconds after cancellation'
+                : `its supervisor rejected the command request (${frame.reason}${detail})`,
+            );
+          } else if (
             frame.type === 'exit' &&
             Number.isInteger(frame.code) &&
             (frame.reason === null ||
-              ['cancelled', 'timeout', 'limit', 'connection'].includes(frame.reason))
+              ['cancelled', 'timeout', 'install', 'limit', 'connection'].includes(frame.reason))
           ) {
             response = { code: frame.code, reason: frame.reason };
           } else if (
@@ -406,26 +525,52 @@ function runSupervisedCommand(options: {
           ) {
             const bytes = Buffer.from(frame.data, 'base64');
             size += bytes.length;
-            if (size > maxBytes) cancel();
-            else if (options.onData) options.onData(bytes);
+            if (size > maxBytes) {
+              exceeded ??= 'limit';
+              cancel();
+            } else if (options.onData) options.onData(bytes);
             else (frame.type === 'stdout' ? output : errors).push(bytes);
           } else throw new Error();
         } catch {
-          return unavailable();
+          const detail = transportError.trim();
+          return unavailable(
+            `its supervisor sent an invalid response${detail ? ` (${detail})` : ''}`,
+          );
         }
       }
-      if (Buffer.byteLength(incoming) > 32768) unavailable();
+      if (Buffer.byteLength(incoming) > 32768)
+        unavailable('its supervisor sent an invalid response');
     });
     child.on('close', (code) => {
       if (settled) return;
-      if (code !== 0 || !response || incoming) return unavailable();
+      if (code !== 0 || !response || incoming) {
+        const detail = [code === null ? '' : `exit code ${code}`, transportError.trim()]
+          .filter(Boolean)
+          .join(': ');
+        return unavailable(
+          `its command stream closed before the command confirmed it finished${detail ? ` (${detail})` : ''}`,
+        );
+      }
       settled = true;
       cleanup();
-      if (options.signal?.aborted || response.reason === 'cancelled')
+      const reason =
+        response.reason && response.reason !== 'cancelled'
+          ? response.reason
+          : (exceeded ?? response.reason);
+      if (options.signal?.aborted || reason === 'cancelled')
         return reject(new WorkspaceCommandError(false, 'Task cancelled.'));
-      if (cancelling || response.reason)
+      if (reason)
         return reject(
-          new WorkspaceCommandError(false, 'Workspace command exceeded its time or output limit.'),
+          new WorkspaceCommandError(
+            false,
+            reason === 'timeout'
+              ? `Workspace command ran longer than its ${timeoutMs / 1000}-second limit.`
+              : reason === 'install'
+                ? `The connected CLI install ran longer than its ${cliInstallTimeoutMs / 1000}-second limit.`
+                : reason === 'limit'
+                  ? `Workspace command output passed its ${byteSize(maxBytes)} limit.`
+                  : 'Workspace command stopped because its connection to Nod closed.',
+          ),
         );
       resolve({
         stdout: Buffer.concat(output),

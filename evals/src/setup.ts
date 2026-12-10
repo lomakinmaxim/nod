@@ -22,12 +22,39 @@ async function call(
 }
 
 export async function prepare(stack: Stack, world: World, timeZone: string) {
+  const preferences = await (await call(stack, 'GET', '/api/preferences')).json();
   await call(stack, 'PATCH', '/api/preferences', {
     timeZone,
     quietHoursEnabled: false,
+    ...('proactivePaused' in preferences ? { proactivePaused: false } : {}),
     notificationRule: world.notificationRule ?? '',
     ...(world.rules ? { rules: world.rules } : {}),
   });
+  if (stack.home)
+    await stack.pool.query('UPDATE preferences SET local_files_enabled=true, local_keep_out=$1', [
+      ['/Volumes', '/media', '/run/media'],
+    ]);
+  if (world.seedUsageUsd !== undefined) {
+    const owner = await stack.pool.query('SELECT owner_id FROM preferences LIMIT 1');
+    await stack.pool.query(
+      `INSERT INTO model_usage (id, owner_id, turn_id, cost_usd, created_at, details)
+       VALUES ('eval-seed-usage', $1, NULL, $2, now(), $3)`,
+      [
+        owner.rows[0].owner_id,
+        world.seedUsageUsd,
+        JSON.stringify({
+          category: 'agent',
+          operation: 'request',
+          status: 'succeeded',
+          model: 'eval-seed',
+          evalSeed: true,
+          inputTokens: 0,
+          outputTokens: 0,
+        }),
+      ],
+    );
+  }
+  if (world.desktop) await call(stack, 'PATCH', '/api/computer-use', { enabled: true });
   const slugs = world.apps?.services ?? [];
   for (const slug of slugs) {
     await call(stack, 'POST', `/api/apps/${slug}/connect`, { returnTo: 'apps' });

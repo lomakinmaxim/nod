@@ -115,7 +115,11 @@ function reportDetails(entry: unknown) {
 function reportLogs(data: ReportRecord | null) {
   const entries: ReportRecord[] = [];
   const starts = new Map<string, number>();
-  for (const entry of [...rows(data?.logs), ...rows(data?.clientErrors)]) {
+  for (const entry of [
+    ...rows(data?.logs),
+    ...rows(data?.failures),
+    ...rows(data?.clientErrors),
+  ].sort((a, b) => Number(b.ageMs ?? 0) - Number(a.ageMs ?? 0))) {
     const key = typeof entry.callId === 'string' ? `${entry.turnId ?? ''}:${entry.callId}` : null;
     const index = key ? starts.get(key) : undefined;
     if (entry.event === 'tool_end' && index !== undefined) {
@@ -217,7 +221,6 @@ export function FeedbackDiagnostics({
   const logs = reportLogs(data);
   const connections: ReportRecord[] = [
     ...rows(data?.connections),
-    ...rows(data?.browserConnections),
     ...rows(data?.directConnections).map((connection) => ({
       ...connection,
       method: 'direct',
@@ -251,7 +254,7 @@ export function FeedbackDiagnostics({
     <section className="feedback-diagnostics" aria-label="Diagnostic report" data-analytics-private>
       <div className="feedback-diagnostics-heading">
         <label>
-          <Checkbox checked={included} disabled={frozen} onChange={onToggleIncluded} />
+          <Checkbox checked={included} disabled={frozen} onCheckedChange={onToggleIncluded} />
           <span>Include diagnostic report</span>
         </label>
         {included && (

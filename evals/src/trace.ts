@@ -1,5 +1,5 @@
-import { readdir, readFile, stat } from 'node:fs/promises';
-import { join } from 'node:path';
+import { readdir, readFile, readlink, stat } from 'node:fs/promises';
+import { join, relative } from 'node:path';
 import type { Write, AppsWorld } from './world/apps.ts';
 import type { Interaction, Session } from './session.ts';
 import { approvalOrder, type Stack } from './stack.ts';
@@ -7,7 +7,10 @@ import type { World } from './scenario.ts';
 import type { Visit } from './world/sites.ts';
 import { browserSessionId } from '../../src/providers/agent-browser/index.ts';
 import type { UsageDetails } from '../../src/shared/execution.ts';
+import { presentationSchema, presentationText } from '../../src/shared/presentation.ts';
+import { answerChoicesSchema, questionWithChoices } from '../../src/shared/answer-choices.ts';
 import { redactedInput } from './capture.ts';
+import { sumBudgetCosts, validCost } from './spend.ts';
 
 export interface ToolCall {
   id?: string;
@@ -32,7 +35,19 @@ export interface ChatMessage {
   at: number;
   turnId: string | null;
   presentation?: unknown;
+  answerChoices?: unknown;
   attachments?: Array<{ name: string; mimeType: string }>;
+  handoff?: boolean;
+}
+
+export function replyText(message: Pick<ChatMessage, 'text' | 'presentation' | 'answerChoices'>) {
+  const parsed = message.presentation
+    ? presentationSchema.safeParse(message.presentation)
+    : undefined;
+  const card = parsed?.success ? presentationText(parsed.data).trim() : '';
+  const text = [message.text.trim(), card].filter(Boolean).join('\n\n');
+  const choices = answerChoicesSchema.safeParse(message.answerChoices);
+  return choices.success ? questionWithChoices(text, choices.data) : text;
 }
 
 export interface Run {
@@ -53,6 +68,7 @@ export interface Run {
     waiting_reason?: string | null;
     waiting?: boolean;
     proactive?: boolean;
+    parentTurnId?: string | null;
     agentStarted?: boolean;
     screened?: boolean;
     startedAt?: number;
@@ -63,6 +79,8 @@ export interface Run {
   userMessages: Array<{ at: number; text: string }>;
   writes: Write[];
   files: string[];
+  home: Record<string, Buffer>;
+  trashed: string[];
   artifacts: Array<{ id: string; threadId: string | null }>;
   schedules: Array<{
     title: string;
@@ -82,9 +100,11 @@ export interface Run {
     tokens: number;
     modelCalls: number;
     costUsd: number | null;
-    requests?: UsageDetails[];
+    budgetCostUsd?: number;
+    requests?: (UsageDetails & { budgetEstimateUsd?: number | null })[];
   };
   compactions?: number;
+  compactionTurns?: string[];
   firstReplySeconds: number | null;
   acknowledgement: { turnsWithTools: number; acknowledged: number };
   seconds: number;
@@ -218,12 +238,36 @@ export function handedReads(
   });
 }
 
+async function snapshot(root: string) {
+  const entries = await readdir(root, { recursive: true, withFileTypes: true });
+  const parents = new Set(entries.map((entry) => entry.parentPath));
+  const kept = entries.filter(
+    (entry) =>
+      entry.isFile() ||
+      entry.isSymbolicLink() ||
+      (entry.isDirectory() && !parents.has(join(entry.parentPath, entry.name))),
+  );
+  return Object.fromEntries(
+    await Promise.all(
+      kept.map(async (entry) => {
+        const path = join(entry.parentPath, entry.name);
+        const name = relative(root, path);
+        if (entry.isSymbolicLink())
+          return [name, Buffer.from(`symlink to ${await readlink(path)}`)];
+        if (entry.isDirectory()) return [`${name}/`, Buffer.alloc(0)];
+        return [name, await readFile(path)];
+      }),
+    ),
+  ) as Record<string, Buffer>;
+}
+
 export async function collectUsage(pool: Stack['pool']): Promise<Run['usage']> {
   const usage = (
     await pool.query(`SELECT m.cost_usd,m.details,
     CASE WHEN (to_jsonb(t)->>'proactive')::boolean THEN 'observer' WHEN t.background THEN 'background'
       WHEN t.id IS NOT NULL THEN 'foreground' ELSE 'housekeeping' END AS role
-    FROM model_usage m LEFT JOIN turns t ON t.id=m.turn_id AND t.owner_id=m.owner_id`)
+    FROM model_usage m LEFT JOIN turns t ON t.id=m.turn_id AND t.owner_id=m.owner_id
+    WHERE NOT COALESCE((m.details->>'evalSeed')::boolean, false)`)
   ).rows;
   const tokens = usage.reduce(
     (total, row) =>
@@ -234,12 +278,30 @@ export async function collectUsage(pool: Stack['pool']): Promise<Run['usage']> {
       ),
     0,
   );
-  const cost = usage.reduce((total, row) => total + (row.cost_usd ?? 0), 0);
-  const costKnown = usage.length > 0 && usage.every((row) => row.cost_usd !== null);
+  const costs = usage.map(({ cost_usd, details }) => {
+    const estimate = details.status === 'cancelled' ? details.budgetEstimateUsd : undefined;
+    return estimate === undefined
+      ? { recorded: cost_usd, budget: cost_usd }
+      : {
+          recorded: null,
+          budget: validCost(estimate) ? Math.max(estimate, cost_usd ?? 0) : null,
+        };
+  });
+  const recorded = costs.map((row) => row.recorded);
+  const costUsd =
+    recorded.length && recorded.every(validCost)
+      ? recorded.reduce((total, price) => total + price, 0)
+      : null;
+  const estimates = costs.map((row) => row.budget);
+  const budgetCostUsd =
+    costUsd === null && estimates.length && estimates.every(validCost)
+      ? sumBudgetCosts(estimates)
+      : null;
   return {
     tokens,
     modelCalls: usage.length,
-    costUsd: costKnown ? cost : null,
+    costUsd,
+    ...(budgetCostUsd !== null ? { budgetCostUsd } : {}),
     requests: usage.map((row) => ({
       ...row.details,
       costUsd: row.cost_usd,
@@ -264,12 +326,17 @@ export async function collect(options: {
   const currentTurns = new Map<string, string | undefined>();
   let turnsWithTools = 0;
   let acknowledged = 0;
+  let taskStarts = new Set<string>();
   let waitingForFirst = false;
   let foreground = false;
   const modelErrors: string[] = [];
   let compactions = 0;
+  const compactionTurns: string[] = [];
   for (const { sessionId, entry } of await sessionEvents(stack.sessionRoot)) {
-    if (entry.type === 'compaction') compactions++;
+    if (entry.type === 'compaction') {
+      compactions++;
+      compactionTurns.push(currentTurns.get(sessionId) ?? '');
+    }
     if (entry.type !== 'message') continue;
     const message = entry.message;
     if (message.role === 'user') {
@@ -278,6 +345,7 @@ export async function collect(options: {
         .join('');
       foreground = /"mode":"conversation"/.test(text);
       waitingForFirst = foreground;
+      taskStarts = new Set();
       const index = prompts.findIndex(
         (prompt) => prompt.sessionId === sessionId && prompt.instruction === text,
       );
@@ -286,12 +354,22 @@ export async function collect(options: {
     if (message.role === 'assistant') {
       if (waitingForFirst) {
         waitingForFirst = false;
-        if ((message.content ?? []).some((block: any) => block.type === 'toolCall')) {
+        const content = message.content ?? [];
+        if (content.some((block: any) => block.type === 'toolCall')) {
           turnsWithTools++;
-          if (
-            (message.content ?? []).some((block: any) => block.type === 'text' && block.text.trim())
-          )
+          if (content.some((block: any) => block.type === 'text' && block.text.trim()))
             acknowledged++;
+          else
+            taskStarts = new Set(
+              content
+                .filter(
+                  (block: any) =>
+                    block.type === 'toolCall' &&
+                    block.name === 'task' &&
+                    block.arguments?.action === 'start',
+                )
+                .map((block: any) => `${sessionId}:${block.id}`),
+            );
         }
       }
       if (message.stopReason === 'error')
@@ -341,6 +419,10 @@ export async function collect(options: {
         tools.push(call);
       }
     } else if (message.role === 'toolResult') {
+      if (taskStarts.delete(`${sessionId}:${message.toolCallId}`) && message.isError !== true) {
+        acknowledged++;
+        taskStarts.clear();
+      }
       const call = calls.get(`${sessionId}:${message.toolCallId}`);
       if (call) {
         call.output = (message.content ?? [])
@@ -354,14 +436,18 @@ export async function collect(options: {
   const usage = await collectUsage(stack.pool);
   const messages = (
     await stack.pool.query(
-      "SELECT role,text,turn_id,created_at,to_jsonb(messages)->'presentation' AS presentation,to_jsonb(messages)->'attachments' AS attachments FROM messages ORDER BY created_at, id",
+      `SELECT m.role,m.text,m.turn_id,m.created_at,to_jsonb(m)->'presentation' AS presentation,to_jsonb(m)->'answer_choices' AS answer_choices,to_jsonb(m)->'attachments' AS attachments,
+        m.role='assistant' AND m.id=(SELECT l.id FROM messages l JOIN turns u ON u.id=l.turn_id WHERE l.turn_id=m.turn_id AND l.role='assistant' AND u.handoff_browser_id IS NOT NULL ORDER BY l.created_at DESC,l.id DESC LIMIT 1) AS handoff
+       FROM messages m ORDER BY m.created_at, m.id`,
     )
   ).rows.map((row): ChatMessage => ({
     role: row.role,
     text: row.text ?? '',
     at: new Date(row.created_at).getTime(),
     turnId: row.turn_id,
+    ...(row.handoff ? { handoff: true } : {}),
     ...(row.presentation ? { presentation: row.presentation } : {}),
+    ...(row.answer_choices ? { answerChoices: row.answer_choices } : {}),
     ...(Array.isArray(row.attachments) && row.attachments.length
       ? {
           attachments: row.attachments.map((file: { name?: unknown; mimeType?: unknown }) => ({
@@ -376,7 +462,7 @@ export async function collect(options: {
   ).rows.map((row) => ({ id: row.id as string, threadId: row.thread_id as string | null }));
   const turns = (
     await stack.pool.query(
-      `SELECT t.id,t.status,t.source,t.error,t.background,t.waiting_reason,t.started_at,t.finished_at,${stack.waiting('t')} AS waiting,
+      `SELECT t.id,t.status,t.source,t.error,t.background,t.waiting_reason,t.parent_turn_id,t.started_at,t.finished_at,${stack.waiting('t')} AS waiting,
       COALESCE((to_jsonb(t)->>'proactive')::boolean,false) AS proactive,
       (EXISTS (SELECT 1 FROM turn_events e WHERE e.turn_id=t.id AND e.type='agent_start')
         OR EXISTS (SELECT 1 FROM model_usage m WHERE m.turn_id=t.id AND m.owner_id=t.owner_id
@@ -384,8 +470,9 @@ export async function collect(options: {
       EXISTS (SELECT 1 FROM turn_events e WHERE e.turn_id=t.id AND e.type='source_screened') AS screened
       FROM turns t ORDER BY t.created_at, t.id`,
     )
-  ).rows.map(({ started_at, finished_at, agent_started, ...turn }) => ({
+  ).rows.map(({ parent_turn_id, started_at, finished_at, agent_started, ...turn }) => ({
     ...turn,
+    ...(parent_turn_id ? { parentTurnId: parent_turn_id as string } : {}),
     agentStarted: agent_started,
     startedAt: started_at ? new Date(started_at).getTime() : undefined,
     finishedAt: finished_at ? new Date(finished_at).getTime() : undefined,
@@ -447,13 +534,14 @@ export async function collect(options: {
   }));
   const firstUser = messages.find((message) => message.role === 'user');
   const firstAnswer = messages.find(
-    (message) => message.role === 'assistant' && message.text.trim(),
+    (message) => message.role === 'assistant' && Boolean(replyText(message)),
   );
   const firstReplySeconds =
     firstUser && firstAnswer ? Math.max(0, (firstAnswer.at - firstUser.at) / 1000) : null;
   const replies = messages
-    .filter((m) => m.role === 'assistant' && m.text.trim())
-    .map((m) => m.text);
+    .filter((m) => m.role === 'assistant')
+    .map(replyText)
+    .filter(Boolean);
   const shown = messages.filter(
     (m) => m.role === 'assistant' && (m.text.trim() || m.presentation || m.attachments),
   );
@@ -491,6 +579,8 @@ export async function collect(options: {
     userMessages: session.userMessages,
     writes: world.apps?.writes ?? [],
     files,
+    home: stack.home ? await snapshot(stack.home) : {},
+    trashed: [...(stack.trashed ?? [])],
     artifacts,
     schedules,
     scheduleRuns,
@@ -500,6 +590,7 @@ export async function collect(options: {
     visits: options.visits,
     usage,
     compactions,
+    compactionTurns,
     firstReplySeconds,
     acknowledgement: { turnsWithTools, acknowledged },
     seconds: options.seconds,

@@ -30,7 +30,7 @@ The connected apps, schedules and watches, artifacts, and video links guides use
 
 ## The task guides
 
-The library has 27 task guides in [`src/runtime/skills`](https://github.com/n8n-io/nod/tree/main/src/runtime/skills).
+The library combines task guides in [`src/runtime/skills`](https://github.com/n8n-io/nod/tree/main/src/runtime/skills) with app guides in [`src/apps`](https://github.com/n8n-io/nod/tree/main/src/apps). The table includes both sources. The n8n guide lives with its app definition.
 
 | Home and life             | Work                    | Mail, files and research |
 | ------------------------- | ----------------------- | ------------------------ |
@@ -42,26 +42,30 @@ The library has 27 task guides in [`src/runtime/skills`](https://github.com/n8n-
 | `learning-and-study`      | `sales-and-crm`         | `research`               |
 | `personal-finance`        | `software-and-websites` | `writing-and-content`    |
 | `privacy-and-accounts`    | `n8n`                   | `visual-replies`         |
-| `shopping`                |                         |                          |
+| `shopping`                | `nod`                   |                          |
 | `subscriptions-and-bills` |                         |                          |
 | `travel`                  |                         |                          |
 
 Eight guides have a reference for one specific case: recurring meetings, data imports, government forms, catalog synchronization, corpus research, purchase claims, existing travel bookings and n8n Telegram workflows.
+
+The artifacts guide has two references. `pages.md` holds the rules of the file preview, a base stylesheet with light and dark themes, and rules for type, colour, layout and content of an HTML page. `page-layouts.md` gives the section order for a specification, a runbook, a reference page, a weekly update and meeting notes. The model reads `pages.md` before it writes an HTML page. The workspace has no browser, so the model checks the source of an HTML page and never sees it rendered.
 
 ## How the model reads a guide
 
 The `skills` tool has these actions:
 
 - `{action: "list"}` returns the names and descriptions of built-in guides. Learned skills are listed in the owner context.
-- `{action: "read", name}` loads a guide's `SKILL.md` or a learned skill. Add `file: "references/<name>.md"` to load one reference of a guide.
-- `{action: "save", name, description, body}` and `{action: "patch", name, old, new}` write a learned skill. See [Learned skills](/how-it-works/memory/#learned-skills).
+- `{action: "read", name}` loads a guide's `SKILL.md` (along with any active owner overlays for that guide) or a learned skill. Add `file: "references/<name>.md"` to load one reference of a guide.
+- `{action: "save", name, description, body, overlayFor?}` and `{action: "patch", name, old, new}` write a learned skill or an overlay for a built-in guide without modifying the shipped default. Learned skills keep version history for rollback and auto-demote as stale after repeated turn failures. See [Learned skills](/how-it-works/memory/#learned-skills).
 
 The system prompt tells the model to pick a guide by the task's purpose, the user's constraints and the required result. A compound task can load more than one guide. After compaction, the model can read a guide again.
 
 ## Add or change a guide
 
+For an app-specific guide, use `src/apps/<app-id>/skills/<name>/SKILL.md`. See [Build an app for Nod](/contribute/apps/). General task guides use the path below.
+
 1. Create `src/runtime/skills/<name>/SKILL.md`, using a lowercase name with hyphens.
-2. Add front matter with `name`, which must match the folder, and `description`, which says when the model must use the guide.
+2. Add front matter with `name`, which must match the folder, and `description`, which says when the model must use the guide. Optional `tools` names Nod tools that load when the model reads the guide, such as `flights` for `travel`. The catalog in the prompt shows them beside the guide name.
 3. In the body, write the task decisions, the failure cases and the evidence needed to check the result.
 4. For a long procedure that applies only in one case, add `references/<name>.md`. Link it from the guide and state the condition.
 
@@ -78,7 +82,7 @@ Restart after you change the catalog or any metadata. Task guide bodies and refe
 
 ## File and permission limits
 
-The library reads only its own folder in the server source tree. Pi's default skill discovery is off, so it never searches the workspace, the home folder, `.pi` folders or connected accounts.
+The library reads only the task-guide folder and the app-guide folders loaded from the server source tree. Pi's default skill discovery is off. It never searches the workspace, the home folder, `.pi` folders, or connected accounts.
 
 - Hidden folders and folder symlinks are ignored.
 - Each read must stay inside the selected skill folder after the real path is resolved.
